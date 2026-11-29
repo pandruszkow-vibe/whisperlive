@@ -504,7 +504,7 @@ void ShowMenu(POINT pt) {
     AppendMenuW(disp, MF_STRING, ID_FONT_SMALLER, L"Smaller text");
     AppendMenuW(disp, MF_STRING, ID_SNAP_BOTTOM, L"Snap to bottom of this monitor");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(disp), L"Display");
-    AppendMenuW(m, MF_STRING, ID_TOGGLE_WINDOW, IsWindowVisible(g.hwnd) ? L"Hide window\tEsc" : L"Show window");
+    AppendMenuW(m, MF_STRING, ID_TOGGLE_WINDOW, IsWindowVisible(g.hwnd) ? L"Hide window" : L"Show window");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_COPY, L"Copy transcript\tCtrl+C");
     AppendMenuW(m, MF_STRING, ID_SAVE, L"Save transcript…\tCtrl+S");
@@ -700,8 +700,10 @@ void Paint(HWND hwnd) {
         RECT draw = area;
         draw.top = area.bottom - textH;  // may be above area.top: clipped
         draw.bottom = area.bottom;
-        RECT clipRect{area.left - outline, g.cfg.maxLines > 0 ? area.top : area.top - outline, area.right + outline,
-                      area.bottom + outline};
+        // With a line limit, inset the top by the outline width so the outline of the hidden line
+        // above (its descenders) can't bleed in; that strip is the font's internal leading.
+        RECT clipRect{area.left - outline, g.cfg.maxLines > 0 ? area.top + outline : area.top - outline,
+                      area.right + outline, area.bottom + outline};
         HRGN clip = CreateRectRgnIndirect(&clipRect);
         SelectClipRgn(dc, clip);
         // Greedy word wrap is prefix-stable, so drawing the whole text (outline + light grey)
@@ -812,8 +814,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 OnCommand(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? ID_FONT_BIGGER : ID_FONT_SMALLER);
             return 0;
         case WM_KEYDOWN:
-            if (wp == VK_ESCAPE) SetVisible(false);
-            else if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) CopyTranscript();
+            // (No Esc-to-hide: on an AV desk a stray keypress must not drop the subtitles.)
+            if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) CopyTranscript();
             else if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) SaveTranscriptDialog();
             return 0;
         case WM_COMMAND: OnCommand(LOWORD(wp)); return 0;
