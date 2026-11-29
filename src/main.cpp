@@ -38,7 +38,14 @@ enum : UINT {
     ID_EXIT,
     ID_FONT_BIGGER,
     ID_FONT_SMALLER,
-    ID_TRANSPARENT,
+    ID_USE_PROMPT,
+    ID_CLEAN_OUTPUT,
+    ID_HIDE_TENTATIVE,
+    ID_SNAP_BOTTOM,
+    ID_CHAN_MIX = 150,
+    ID_CHAN_BASE = 151,  // 151..182 = channel 1..32
+    ID_BG_BASE = 190,    // 190..193 backgrounds
+    ID_LINES_BASE = 195, // 195..199 line limits
     ID_DEV_DEFAULT = 200,
     ID_DEV_BASE = 201,  // 201..299 devices
     ID_LANG_BASE = 300,  // 300..399 languages
@@ -58,6 +65,14 @@ const Lang kLangs[] = {
 };
 const int kOpacities[] = {100, 90, 80, 70, 60, 50};
 
+// Backgrounds. Black / chroma green suit a projector feed or a vMix/OBS/ATEM keyer;
+// "transparent" colour-keys the background so only the outlined text floats on screen.
+enum Bg { BG_DARK = 0, BG_BLACK, BG_GREEN, BG_TRANSPARENT, BG_COUNT };
+const wchar_t* const kBgNames[BG_COUNT] = {L"Dark grey", L"Black (luma key / projector)", L"Chroma green #00B140",
+                                           L"Transparent (text only)"};
+const COLORREF kBgColours[BG_COUNT] = {RGB(18, 18, 22), RGB(0, 0, 0), RGB(0, 177, 64), RGB(0, 0, 1)};
+const int kLineLimits[] = {0, 1, 2, 3, 4};  // 0 = fill the window
+
 // ---------------------------------------------------------------- settings
 struct Settings {
     std::wstring modelPath;
@@ -65,9 +80,14 @@ struct Settings {
     std::string language = "auto";
     bool translate = false;
     bool fast = false;
+    bool usePrompt = true;
     int fontPt = 18;
     int opacity = 90;
-    bool transparentBg = false;  // subtitle mode: only the outlined text is visible
+    int background = BG_DARK;
+    bool cleanOutput = false;    // hide status line + level meter (program feed)
+    bool hideTentative = false;  // show only final text (audience never sees rewrites)
+    int maxLines = 0;            // 0 = fill window; else roll-up captions with N lines
+    int channel = -1;            // input channel of the device, -1 = mix all
     bool visible = true;
     bool hasRect = false;
     RECT rect{};
@@ -123,10 +143,15 @@ Settings LoadSettings() {
         s.language = "auto";
     s.translate = RegDword(k, L"Translate", 0) != 0;
     s.fast = RegDword(k, L"Fast", 0) != 0;
+    s.usePrompt = RegDword(k, L"UsePrompt", 1) != 0;
     s.fontPt = std::clamp<int>(int(RegDword(k, L"FontPt", 18)), 8, 96);
     s.opacity = std::clamp<int>(int(RegDword(k, L"Opacity", 90)), 30, 100);
     s.visible = RegDword(k, L"Visible", 1) != 0;
-    s.transparentBg = RegDword(k, L"TransparentBg", 0) != 0;
+    s.background = std::clamp<int>(int(RegDword(k, L"Background", BG_DARK)), 0, BG_COUNT - 1);
+    s.cleanOutput = RegDword(k, L"CleanOutput", 0) != 0;
+    s.hideTentative = RegDword(k, L"HideTentative", 0) != 0;
+    s.maxLines = std::clamp<int>(int(RegDword(k, L"MaxLines", 0)), 0, 4);
+    s.channel = std::clamp<int>(int(RegDword(k, L"Channel", 0)) - 1, -1, 31);  // stored +1
     if (RegDword(k, L"HasRect", 0)) {
         s.hasRect = true;
         s.rect.left = LONG(RegDword(k, L"Left", 0));
@@ -147,10 +172,15 @@ void SaveSettings(const Settings& s) {
     RegPutStr(k, L"Language", Widen(s.language));
     RegPutDword(k, L"Translate", s.translate);
     RegPutDword(k, L"Fast", s.fast);
+    RegPutDword(k, L"UsePrompt", s.usePrompt);
     RegPutDword(k, L"FontPt", DWORD(s.fontPt));
     RegPutDword(k, L"Opacity", DWORD(s.opacity));
     RegPutDword(k, L"Visible", s.visible);
-    RegPutDword(k, L"TransparentBg", s.transparentBg);
+    RegPutDword(k, L"Background", DWORD(s.background));
+    RegPutDword(k, L"CleanOutput", s.cleanOutput);
+    RegPutDword(k, L"HideTentative", s.hideTentative);
+    RegPutDword(k, L"MaxLines", DWORD(s.maxLines));
+    RegPutDword(k, L"Channel", DWORD(s.channel + 1));
     RegPutDword(k, L"HasRect", s.hasRect);
     RegPutDword(k, L"Left", DWORD(s.rect.left));
     RegPutDword(k, L"Top", DWORD(s.rect.top));
@@ -211,7 +241,8 @@ constexpr COLORREF kKey = RGB(0, 0, 1);
 
 // Keyed pixels are click-through, so in transparent mode the background is revealed while
 // the pointer is over the window (entered via the text), letting the user move/resize it.
-bool KeyedNow() { return g.cfg.transparentBg && !g.revealed; }
+bool KeyedNow() { return g.cfg.background == BG_TRANSPARENT && !g.revealed; }
+COLORREF BgColour() { return g.cfg.background == BG_TRANSPARENT ? (g.revealed ? kBgColours[BG_DARK] : kKey) : kBgColours[g.cfg.background]; }
 
 void ApplyOpacity() {
     SetLayeredWindowAttributes(g.hwnd, kKey, BYTE(g.cfg.opacity * 255 / 100), LWA_ALPHA | (KeyedNow() ? LWA_COLORKEY : 0));
@@ -279,13 +310,15 @@ void AddTray() {
     Shell_NotifyIconW(NIM_SETVERSION, &g.nid);
 }
 
+void SaveWindowRect();
+
 // ---------------------------------------------------------------- actions
 void StartCapture() {
     g.capture.Stop();
     g.tr->ResetAudio();
     std::wstring id = g.overrideDevice.empty() ? g.cfg.deviceId : g.overrideDevice;
     g.capture.Start(
-        id, [](const float* s, size_t n) { g.tr->Push(s, n); },
+        id, g.cfg.channel, [](const float* s, size_t n) { g.tr->Push(s, n); },
         [](bool running, const std::wstring& msg) {
             EnterCriticalSection(&g.capLock);
             g.capRunning = running;
@@ -300,6 +333,7 @@ void PushOptions() {
     o.language = g.cfg.language;
     o.translate = g.cfg.translate;
     o.fast = g.cfg.fast;
+    o.usePrompt = g.cfg.usePrompt;
     g.tr->SetOptions(o);
 }
 
@@ -366,6 +400,31 @@ void SetVisible(bool v) {
     SaveSettings(g.cfg);
 }
 
+// Full monitor width (work area), tall enough for the line limit (or 3 lines), at the bottom.
+void SnapToBottom() {
+    HMONITOR mon = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    HDC dc = GetDC(g.hwnd);
+    HGDIOBJ old = SelectObject(dc, g.fontText);
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, g.fontStatus);
+    TEXTMETRICW sm;
+    GetTextMetricsW(dc, &sm);
+    SelectObject(dc, old);
+    ReleaseDC(g.hwnd, dc);
+    int lines = g.cfg.maxLines ? g.cfg.maxLines : 3;
+    int outline = std::max(2, int(std::lround(tm.tmHeight * 0.075)));
+    int chrome = g.cfg.cleanOutput ? Scale(12) : Scale(6) + sm.tmHeight + Scale(6);
+    int h = chrome + lines * tm.tmHeight + Scale(12) + outline;
+    RECT wa = mi.rcWork;
+    int margin = Scale(16);
+    SetWindowPos(g.hwnd, HWND_TOPMOST, wa.left + margin, wa.bottom - h - margin, (wa.right - wa.left) - 2 * margin, h,
+                 SWP_NOACTIVATE);
+    SaveWindowRect();
+}
+
 void ShowMenu(POINT pt) {
     Transcriber::View v = g.tr->Snapshot(0);
     HMENU m = CreatePopupMenu();
@@ -390,6 +449,22 @@ void ShowMenu(POINT pt) {
     if (!g.cfg.deviceId.empty() && !any) AppendMenuW(dev, MF_STRING | MF_GRAYED | MF_CHECKED, 0, L"(saved device not present)");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(dev), L"Microphone");
 
+    HMENU ch = CreatePopupMenu();
+    const int nch = std::min(g.capture.Channels(), 32);
+    AppendMenuW(ch, MF_STRING | (g.cfg.channel < 0 ? MF_CHECKED : 0), ID_CHAN_MIX, L"Mix all channels");
+    if (nch > 1) AppendMenuW(ch, MF_SEPARATOR, 0, nullptr);
+    for (int c = 0; nch > 1 && c < nch; ++c) {
+        std::wstring t = L"Channel " + std::to_wstring(c + 1);
+        AppendMenuW(ch, MF_STRING | (g.cfg.channel == c ? MF_CHECKED : 0), ID_CHAN_BASE + UINT(c), t.c_str());
+    }
+    if (g.cfg.channel >= nch && g.cfg.channel >= 0) {
+        std::wstring t = L"Channel " + std::to_wstring(g.cfg.channel + 1) + L" (not on this device)";
+        AppendMenuW(ch, MF_STRING | MF_GRAYED | MF_CHECKED, 0, t.c_str());
+    }
+    if (nch <= 1) AppendMenuW(ch, MF_STRING | MF_GRAYED, 0, nch == 1 ? L"(device is mono)" : L"(channel count unknown)");
+    std::wstring chLabel = g.cfg.channel < 0 ? L"Input channel: mix" : L"Input channel: " + std::to_wstring(g.cfg.channel + 1);
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(ch), chLabel.c_str());
+
     AppendMenuW(m, MF_STRING, ID_LOAD_MODEL, L"Load model…");
 
     HMENU lang = CreatePopupMenu();
@@ -401,6 +476,7 @@ void ShowMenu(POINT pt) {
                 multiFlag ? L"Language (English-only model)" : L"Language");
     AppendMenuW(m, MF_STRING | multiFlag | (g.cfg.translate ? MF_CHECKED : 0), ID_TRANSLATE, L"Translate to English");
     AppendMenuW(m, MF_STRING | (g.cfg.fast ? MF_CHECKED : 0), ID_FAST, L"Fast mode (lower latency, less accurate)");
+    AppendMenuW(m, MF_STRING | (g.cfg.usePrompt ? MF_CHECKED : 0), ID_USE_PROMPT, L"Use previous text as context");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
     HMENU op = CreatePopupMenu();
@@ -408,10 +484,26 @@ void ShowMenu(POINT pt) {
         std::wstring t = std::to_wstring(kOpacities[i]) + L"%";
         AppendMenuW(op, MF_STRING | (g.cfg.opacity == kOpacities[i] ? MF_CHECKED : 0), ID_OPACITY_BASE + UINT(i), t.c_str());
     }
-    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(op), L"Opacity");
-    AppendMenuW(m, MF_STRING | (g.cfg.transparentBg ? MF_CHECKED : 0), ID_TRANSPARENT, L"Transparent background (subtitle style)");
-    AppendMenuW(m, MF_STRING, ID_FONT_BIGGER, L"Larger text\tCtrl+Wheel");
-    AppendMenuW(m, MF_STRING, ID_FONT_SMALLER, L"Smaller text");
+    HMENU bgm = CreatePopupMenu();
+    for (int i = 0; i < BG_COUNT; ++i)
+        AppendMenuW(bgm, MF_STRING | (g.cfg.background == i ? MF_CHECKED : 0), ID_BG_BASE + UINT(i), kBgNames[i]);
+    HMENU lines = CreatePopupMenu();
+    for (size_t i = 0; i < std::size(kLineLimits); ++i) {
+        std::wstring t = kLineLimits[i] ? std::to_wstring(kLineLimits[i]) + (kLineLimits[i] == 1 ? L" line" : L" lines")
+                                        : std::wstring(L"Fill window");
+        AppendMenuW(lines, MF_STRING | (g.cfg.maxLines == kLineLimits[i] ? MF_CHECKED : 0), ID_LINES_BASE + UINT(i), t.c_str());
+    }
+    HMENU disp = CreatePopupMenu();
+    AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(bgm), L"Background");
+    AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(lines), L"Lines shown");
+    AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(op), L"Opacity");
+    AppendMenuW(disp, MF_STRING | (g.cfg.cleanOutput ? MF_CHECKED : 0), ID_CLEAN_OUTPUT, L"Clean output (hide status line and meter)");
+    AppendMenuW(disp, MF_STRING | (g.cfg.hideTentative ? MF_CHECKED : 0), ID_HIDE_TENTATIVE, L"Final text only (hide grey draft)");
+    AppendMenuW(disp, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(disp, MF_STRING, ID_FONT_BIGGER, L"Larger text\tCtrl+Wheel");
+    AppendMenuW(disp, MF_STRING, ID_FONT_SMALLER, L"Smaller text");
+    AppendMenuW(disp, MF_STRING, ID_SNAP_BOTTOM, L"Snap to bottom of this monitor");
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(disp), L"Display");
     AppendMenuW(m, MF_STRING, ID_TOGGLE_WINDOW, IsWindowVisible(g.hwnd) ? L"Hide window\tEsc" : L"Show window");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_COPY, L"Copy transcript\tCtrl+C");
@@ -435,6 +527,7 @@ void OnCommand(UINT id) {
             if (i >= g.menuDevices.size()) return;
             nid = g.menuDevices[i].id;
         }
+        if (nid != g.cfg.deviceId) g.cfg.channel = -1;  // channel numbers are per device
         g.cfg.deviceId = nid;
         g.overrideDevice.clear();
         SaveSettings(g.cfg);
@@ -447,6 +540,26 @@ void OnCommand(UINT id) {
         PushOptions();
         return;
     }
+    if (id == ID_CHAN_MIX || (id >= ID_CHAN_BASE && id < ID_CHAN_BASE + 32)) {
+        g.cfg.channel = id == ID_CHAN_MIX ? -1 : int(id - ID_CHAN_BASE);
+        SaveSettings(g.cfg);
+        StartCapture();
+        return;
+    }
+    if (id >= ID_BG_BASE && id < ID_BG_BASE + BG_COUNT) {
+        g.cfg.background = int(id - ID_BG_BASE);
+        g.revealed = false;
+        ApplyOpacity();
+        SaveSettings(g.cfg);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (id >= ID_LINES_BASE && id < ID_LINES_BASE + std::size(kLineLimits)) {
+        g.cfg.maxLines = kLineLimits[id - ID_LINES_BASE];
+        SaveSettings(g.cfg);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    }
     if (id >= ID_OPACITY_BASE && id < ID_OPACITY_BASE + std::size(kOpacities)) {
         g.cfg.opacity = kOpacities[id - ID_OPACITY_BASE];
         ApplyOpacity();
@@ -457,17 +570,22 @@ void OnCommand(UINT id) {
         case ID_LOAD_MODEL: LoadModelDialog(); break;
         case ID_TRANSLATE: g.cfg.translate = !g.cfg.translate; SaveSettings(g.cfg); PushOptions(); break;
         case ID_FAST: g.cfg.fast = !g.cfg.fast; SaveSettings(g.cfg); PushOptions(); break;
+        case ID_USE_PROMPT: g.cfg.usePrompt = !g.cfg.usePrompt; SaveSettings(g.cfg); PushOptions(); break;
         case ID_TOGGLE_WINDOW: SetVisible(!IsWindowVisible(g.hwnd)); break;
         case ID_COPY: CopyTranscript(); break;
         case ID_SAVE: SaveTranscriptDialog(); break;
         case ID_CLEAR: g.tr->ClearTranscript(); break;
-        case ID_TRANSPARENT:
-            g.cfg.transparentBg = !g.cfg.transparentBg;
-            g.revealed = false;
-            ApplyOpacity();
+        case ID_CLEAN_OUTPUT:
+            g.cfg.cleanOutput = !g.cfg.cleanOutput;
             SaveSettings(g.cfg);
             InvalidateRect(g.hwnd, nullptr, FALSE);
             break;
+        case ID_HIDE_TENTATIVE:
+            g.cfg.hideTentative = !g.cfg.hideTentative;
+            SaveSettings(g.cfg);
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+            break;
+        case ID_SNAP_BOTTOM: SnapToBottom(); break;
         case ID_FONT_BIGGER:
         case ID_FONT_SMALLER:
             g.cfg.fontPt = std::clamp(g.cfg.fontPt + (id == ID_FONT_BIGGER ? 2 : -2), 8, 96);
@@ -482,7 +600,7 @@ void OnCommand(UINT id) {
 // ---------------------------------------------------------------- painting
 void DrawLevelBar(HDC dc, int w, bool capRunning) {
     RECT strip{0, 0, w, Scale(3)};
-    HBRUSH bg = CreateSolidBrush(KeyedNow() ? kKey : RGB(18, 18, 22));
+    HBRUSH bg = CreateSolidBrush(BgColour());
     FillRect(dc, &strip, bg);
     DeleteObject(bg);
     float db = 20.0f * std::log10(g.levelShown + 1e-9f);
@@ -504,6 +622,10 @@ void Paint(HWND hwnd) {
         return;
     }
     if (ps.rcPaint.top >= 0 && ps.rcPaint.bottom <= Scale(3)) {
+        if (g.cfg.cleanOutput) {
+            EndPaint(hwnd, &ps);
+            return;
+        }
         // Only the level meter is dirty (10 Hz timer): skip the outlined-text redraw.
         EnterCriticalSection(&g.capLock);
         bool running = g.capRunning;
@@ -523,7 +645,7 @@ void Paint(HWND hwnd) {
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
 
-    HBRUSH bg = CreateSolidBrush(KeyedNow() ? kKey : RGB(18, 18, 22));
+    HBRUSH bg = CreateSolidBrush(BgColour());
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT);
@@ -536,27 +658,28 @@ void Paint(HWND hwnd) {
 
     const int pad = Scale(12);
 
-    DrawLevelBar(dc, w, capRunning);  // level meter along the top edge
-
-    // status line
-    SelectObject(dc, g.fontStatus);
-    TEXTMETRICW tm;
-    GetTextMetricsW(dc, &tm);
-    RECT st{pad, Scale(6), w - pad, Scale(6) + tm.tmHeight};
-    std::wstring status = (capRunning ? L"● " : L"○ ") + capMsg + L"   ·   " + v.status;
-    DrawOutlined(dc, status, st, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT,
-                 capRunning ? RGB(170, 170, 180) : RGB(230, 150, 90), Scale(1), KeyedNow());
+    RECT st{pad, 0, w - pad, 0};
+    if (!g.cfg.cleanOutput) {
+        DrawLevelBar(dc, w, capRunning);  // level meter along the top edge
+        SelectObject(dc, g.fontStatus);
+        TEXTMETRICW tm;
+        GetTextMetricsW(dc, &tm);
+        st = RECT{pad, Scale(6), w - pad, Scale(6) + tm.tmHeight};
+        std::wstring status = (capRunning ? L"● " : L"○ ") + capMsg + L"   ·   " + v.status;
+        DrawOutlined(dc, status, st, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT,
+                     capRunning ? RGB(170, 170, 180) : RGB(230, 150, 90), Scale(1), KeyedNow());
+    }
 
     // transcript, bottom-aligned like captions
     SelectObject(dc, g.fontText);
     RECT area{pad, st.bottom + Scale(6), w - pad, h - pad};
     std::wstring committed = v.committed;
     std::wstring full = committed;
-    if (!v.tentative.empty()) {
+    if (!v.tentative.empty() && !g.cfg.hideTentative) {
         if (!full.empty() && full.back() != L'\n' && full.back() != L' ') full += L' ';
         full += v.tentative;
     }
-    if (full.empty()) {
+    if (full.empty() && !(g.cfg.cleanOutput && v.modelReady)) {  // clean feed stays blank while idle
         full = v.modelReady ? L"Listening…"
                             : (v.loading ? L"Loading model…" : L"No model loaded.\nRight-click here or the tray icon → Load model…");
         committed.clear();
@@ -569,13 +692,16 @@ void Paint(HWND hwnd) {
         area.left += outline;  // keep the outline inside the clip
         area.right -= outline;
         area.bottom -= outline;
+        if (g.cfg.maxLines > 0)  // roll-up captions: only the last N lines
+            area.top = std::max<LONG>(area.top, area.bottom - g.cfg.maxLines * ttm.tmHeight);
         RECT calc{0, 0, area.right - area.left, 0};
         DrawTextW(dc, full.c_str(), int(full.size()), &calc, fmt | DT_CALCRECT);
         int textH = calc.bottom;
         RECT draw = area;
         draw.top = area.bottom - textH;  // may be above area.top: clipped
         draw.bottom = area.bottom;
-        RECT clipRect{area.left - outline, area.top, area.right + outline, area.bottom + outline};
+        RECT clipRect{area.left - outline, g.cfg.maxLines > 0 ? area.top : area.top - outline, area.right + outline,
+                      area.bottom + outline};
         HRGN clip = CreateRectRgnIndirect(&clipRect);
         SelectClipRgn(dc, clip);
         // Greedy word wrap is prefix-stable, so drawing the whole text (outline + light grey)
@@ -663,7 +789,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_NCMOUSEMOVE:
-            if (g.cfg.transparentBg && !g.revealed) {
+            if (g.cfg.background == BG_TRANSPARENT && !g.revealed) {
                 SetRevealed(true);
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE | TME_NONCLIENT, hwnd, 0};
                 TrackMouseEvent(&tme);
@@ -704,7 +830,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == kTimerDevice) {
                 // Following "System default": restart when Windows switches the default mic, and
                 // retry when the device went away.
-                if (g.overrideDevice.empty() && g.cfg.deviceId.empty()) {
+                if (g.overrideDevice.empty() && !g.cfg.deviceId.empty()) {
+                    // Explicit device (e.g. USB/Dante interface): after a dropout, retry every 5 s.
+                    static DWORD lastTry = 0;
+                    EnterCriticalSection(&g.capLock);
+                    bool running = g.capRunning;
+                    LeaveCriticalSection(&g.capLock);
+                    if (!running && GetTickCount() - lastTry > 5000) {
+                        lastTry = GetTickCount();
+                        StartCapture();
+                    }
+                } else if (g.overrideDevice.empty() && g.cfg.deviceId.empty()) {
                     EnterCriticalSection(&g.capLock);
                     bool running = g.capRunning;
                     LeaveCriticalSection(&g.capLock);
@@ -788,6 +924,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     double testExit = 0;
     std::wstring cliModel;
+    bool noPrompt = false;
     for (int i = 1; argv && i < argc; ++i) {
         std::wstring a = argv[i];
         bool more = i + 1 < argc;
@@ -795,9 +932,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--wav" && more) g.overrideDevice = std::wstring(L"wav:") + argv[++i];
         else if (a == L"--test-exit-after" && more) testExit = _wtof(argv[++i]);
         else if (a == L"--test-out" && more) g.testOut = argv[++i];
+        else if (a == L"--no-prompt") noPrompt = true;
     }
     if (argv) LocalFree(argv);
     if (!cliModel.empty()) g.cfg.modelPath = cliModel;
+    if (noPrompt) g.cfg.usePrompt = false;
 
     g.iconIdle = MakeMicIcon(GetSystemMetrics(SM_CXSMICON) * 2, RGB(110, 110, 120));
     g.iconLive = MakeMicIcon(GetSystemMetrics(SM_CXSMICON) * 2, RGB(214, 48, 49));

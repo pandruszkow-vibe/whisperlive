@@ -430,7 +430,7 @@ void Transcriber::Worker() {
             std::lock_guard<std::mutex> lk(m_);
             prompt = TailForPrompt(committed_, 200);
         }
-        if (!prompt.empty()) wp.initial_prompt = prompt.c_str();
+        if (!prompt.empty() && opts.usePrompt) wp.initial_prompt = prompt.c_str();
 
         auto t0 = std::chrono::steady_clock::now();
         // On the final (silence) run, feed only ~0.2 s of the trailing silence: long silent
@@ -470,7 +470,7 @@ void Transcriber::Worker() {
         };
         const char* lang = whisper_lang_str(whisper_full_lang_id(ctx));
         langShown = lang ? lang : "";
-        if (autoLang && stickyLang.empty() && n >= size_t(kRate) * 2 && lang) stickyLang = lang;
+        if (autoLang && stickyLang.empty() && n >= size_t(kRate) * 3 && lang) stickyLang = lang;  // >= 3 s: more reliable
 
         lastRunSize = n;
         if (silenceEnd || n >= size_t(kRate) * 25) {
