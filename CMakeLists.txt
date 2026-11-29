@@ -6,6 +6,8 @@ if(NOT WIN32)
 endif()
 
 option(WL_AVX2 "Build for AVX/AVX2/FMA/F16C/BMI2 CPUs (OFF = SSE4.2-only 'compat' build)" ON)
+option(WL_VULKAN "Build the Vulkan GPU variant (WhisperLive-vulkan.exe)" OFF)
+set(WL_VULKAN_HEADERS_SRC "/usr/include" CACHE PATH "Host dir containing vulkan/ (and vk_video/, spirv/) headers for WL_VULKAN")
 set(WHISPER_CPP_DIR "" CACHE PATH "Existing whisper.cpp checkout (empty = fetch v1.9.6 from GitHub)")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -50,6 +52,31 @@ else()
   set(GGML_SSE42 ON CACHE BOOL "" FORCE)
 endif()
 
+if(WL_VULKAN)
+  set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+  # vulkan-1.dll is loaded lazily at run time (see cmake/vk_loader_shim.c), so the
+  # "import library" we hand to FindVulkan is a tiny static shim, not the real loader.
+  # Stage ONLY the Vulkan headers: putting host /usr/include on a MinGW include path breaks libc headers.
+  set(WL_VULKAN_INCLUDE_DIR "${CMAKE_BINARY_DIR}/vk_inc")
+  file(MAKE_DIRECTORY "${WL_VULKAN_INCLUDE_DIR}")
+  foreach(_d vulkan vk_video spirv)
+    if(EXISTS "${WL_VULKAN_HEADERS_SRC}/${_d}")
+      file(CREATE_LINK "${WL_VULKAN_HEADERS_SRC}/${_d}" "${WL_VULKAN_INCLUDE_DIR}/${_d}" SYMBOLIC)
+    endif()
+  endforeach()
+  set(WL_VK_SHIM_LIB "${CMAKE_BINARY_DIR}/vk_shim/libvulkan-1.a")
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/vk_shim")
+  execute_process(
+    COMMAND ${CMAKE_C_COMPILER} -O2 -c "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vk_loader_shim.c"
+            -I${WL_VULKAN_INCLUDE_DIR} -o "${CMAKE_BINARY_DIR}/vk_shim/vk_loader_shim.o"
+    COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(
+    COMMAND ${CMAKE_AR} rcs "${WL_VK_SHIM_LIB}" "${CMAKE_BINARY_DIR}/vk_shim/vk_loader_shim.o"
+    COMMAND_ERROR_IS_FATAL ANY)
+  set(Vulkan_LIBRARY "${WL_VK_SHIM_LIB}" CACHE FILEPATH "" FORCE)
+  set(Vulkan_INCLUDE_DIR "${WL_VULKAN_INCLUDE_DIR}" CACHE PATH "" FORCE)
+endif()
+
 if(WHISPER_CPP_DIR)
   add_subdirectory("${WHISPER_CPP_DIR}" whisper.cpp EXCLUDE_FROM_ALL)
 else()
@@ -85,6 +112,8 @@ if(MSVC)
   target_link_options(WhisperLive PRIVATE /MANIFEST:NO)  # manifest is embedded via app.rc
 endif()
 
-if(NOT WL_AVX2)
+if(WL_VULKAN)
+  set_target_properties(WhisperLive PROPERTIES OUTPUT_NAME WhisperLive-vulkan)
+elseif(NOT WL_AVX2)
   set_target_properties(WhisperLive PROPERTIES OUTPUT_NAME WhisperLive-compat)
 endif()
