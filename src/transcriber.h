@@ -15,7 +15,7 @@ public:
         std::string language = "auto";  // whisper language code or "auto"
         bool translate = false;          // translate to English
         bool fast = false;               // shrink encoder audio context to the buffered length
-        bool usePrompt = true;           // condition decoding on the tail of the committed text
+        bool usePrompt = false;          // condition decoding on the tail of the committed text
     };
     struct View {
         std::wstring committed;  // tail of the final transcript (display-sized)

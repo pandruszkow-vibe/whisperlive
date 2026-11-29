@@ -80,7 +80,7 @@ struct Settings {
     std::string language = "auto";
     bool translate = false;
     bool fast = false;
-    bool usePrompt = true;
+    bool usePrompt = false;  // A/B: prompt-on lost an utterance start once in 12 runs; loops occur either way
     int fontPt = 18;
     int opacity = 90;
     int background = BG_DARK;
@@ -143,7 +143,7 @@ Settings LoadSettings() {
         s.language = "auto";
     s.translate = RegDword(k, L"Translate", 0) != 0;
     s.fast = RegDword(k, L"Fast", 0) != 0;
-    s.usePrompt = RegDword(k, L"UsePrompt", 1) != 0;
+    s.usePrompt = RegDword(k, L"UsePrompt", 0) != 0;
     s.fontPt = std::clamp<int>(int(RegDword(k, L"FontPt", 18)), 8, 96);
     s.opacity = std::clamp<int>(int(RegDword(k, L"Opacity", 90)), 30, 100);
     s.visible = RegDword(k, L"Visible", 1) != 0;

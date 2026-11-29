@@ -121,7 +121,7 @@ Tray menu (right-click the tray icon or the window):
 - Language: auto-detect or a fixed language (English, Polish, German, French, Spanish, Italian, Portuguese, Dutch, Ukrainian, Russian, Czech, Swedish, Turkish, Arabic, Hindi, Japanese, Korean, Chinese). Disabled for `.en` models.
 - Translate to English (multilingual models only).
 - Fast mode: shrinks the encoder context to the audio actually buffered. Lower latency and CPU use, less accurate.
-- Use previous text as context (default on): passes the tail (about 200 characters) of the committed text to Whisper as its initial prompt. Turn off if it makes Whisper repeat or drift. Command line `--no-prompt` starts with it off for that run.
+- Use previous text as context (default off): passes the tail (about 200 characters) of the committed text to Whisper as its initial prompt. It can make spelling of names more consistent, but in A/B testing (24 runs) it once dropped the start of an utterance that repeated earlier wording, so it is off by default for live use. Command line `--no-prompt` starts with it off for that run.
 - Display:
   - Background: Dark grey, Black (luma key / projector), Chroma green #00B140, Transparent (text only).
   - Lines shown: Fill window, or 1, 2, 3, 4 lines (roll-up: only the last N lines are drawn, bottom-aligned).
@@ -167,10 +167,10 @@ Extra rules, all in `src/transcriber.cpp`:
 - Paragraph break: after a silence commit, if the pause until the next speech (or the continued silence) reaches 2 s, a newline is committed. The pause is measured in audio samples, not wall-clock time.
 - Trailing silence is trimmed to about 0.2 s before the final pass of an utterance (never below 1.2 s of audio in total); long silent tails make Whisper invent text such as "Thank you.".
 - A lone click or pop (fewer than 0.2 s of voiced frames) followed by at least 0.8 s of silence is discarded without running Whisper.
-- Auto language: whisper.cpp runs a separate language-detection encoder pass on every call in auto mode. Instead, the language is taken from the first step that has at least 3 s of audio and reused for the rest of the utterance. It is forgotten at the next commit, on microphone restart, and when language or translate changes. Steps before the 3 s mark still use auto-detect.
+- Auto language: whisper.cpp runs a separate language-detection encoder pass on every call in auto mode. Instead, the language is locked once two consecutive detections agree (the later one on at least 3 s of audio) and reused for the rest of the utterance. It is forgotten at the next commit, on microphone restart, and when language or translate changes. Steps before the 3 s mark still use auto-detect.
 - Fast mode limits the encoder context to the buffered audio (plus 128 units of 20 ms), capped at 1500.
 
-A simple adaptive energy gate (noise floor falls fast, rises about 5 % per second) keeps pure silence away from Whisper. Whisper annotations such as `[BLANK_AUDIO]`, `(music)`, `*applause*` and note symbols are dropped, segments with no-speech probability of 0.6 or more are dropped, and (unless "Use previous text as context" is off) the tail of the committed text is passed back as a prompt for continuity.
+A simple adaptive energy gate (noise floor falls fast, rises about 5 % per second) keeps pure silence away from Whisper. Whisper annotations such as `[BLANK_AUDIO]`, `(music)`, `*applause*` and note symbols are dropped, segments with no-speech probability of 0.6 or more are dropped, and (only if "Use previous text as context" is on) the tail of the committed text is passed back as a prompt for continuity. Degenerate loops such as `7.1-1-1-1…` are collapsed (units of 2–8 bytes repeated 6+ times, single characters 12+ times). Auto-detected language is locked for an utterance only after two consecutive detections agree; with small models, set the language explicitly for live use.
 
 Filters (`src/textfilter.h`, applied in `src/transcriber.cpp`):
 
@@ -190,7 +190,7 @@ Registry key `HKCU\Software\WhisperLive`, written on every change and at exit. V
 | `Language` | REG_SZ | `auto` or a code from the Language menu (`en`, `pl`, ...). Default `auto`. |
 | `Translate` | REG_DWORD | 0/1, default 0. |
 | `Fast` | REG_DWORD | 0/1, default 0. |
-| `UsePrompt` | REG_DWORD | 0/1, default 1 ("Use previous text as context"). |
+| `UsePrompt` | REG_DWORD | 0/1, default 0 ("Use previous text as context"). |
 | `FontPt` | REG_DWORD | Transcript size in points, clamped 8-96, default 18. |
 | `Opacity` | REG_DWORD | Percent, clamped 30-100, default 90 (menu offers 100-50; only applied on Dark grey). |
 | `Background` | REG_DWORD | 0 Dark grey (default), 1 Black, 2 Chroma green, 3 Transparent. |
@@ -209,7 +209,7 @@ The old `TransparentBg` value is no longer read; transparent mode is `Background
 |---|---|
 | `--model <path>` | Use this model file for this run (overrides the saved one). |
 | `--wav <file>` | Testing aid: use a WAV file as the audio source instead of a microphone (honours the saved `Channel`). |
-| `--no-prompt` | Start with "Use previous text as context" off for this run (testing aid). |
+| `--no-prompt` | Force "Use previous text as context" off for this run (testing aid). |
 | `--test-exit-after <sec>` | Testing aid: exit after this many seconds. |
 | `--test-out <file>` | Testing aid: on exit write the full transcript to this UTF-8 file. |
 
