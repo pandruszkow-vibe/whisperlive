@@ -124,7 +124,7 @@ public:
             } else {
                 float sum = 0;
                 for (int c = 0; c < channels_; ++c) sum += Sample(data + (f * channels_ + c) * bytesPerSample_);
-                x = sum / channels_;
+                x = sum / std::sqrt(float(channels_));  // power-preserving: one live channel of 16 isn't -24 dB
             }
             if (filter_) x = lp2_.Run(lp1_.Run(x));
             // linear interpolation between prev_ and x
@@ -293,7 +293,7 @@ void AudioCapture::RunWasapi(std::wstring id) {
             if (FAILED(hr)) { failure = HrText(L"Audio device enumerator", hr); break; }
             hr = id.empty() ? en->GetDefaultAudioEndpoint(eCapture, eConsole, dev.Put()) : en->GetDevice(id.c_str(), dev.Put());
             if (FAILED(hr)) {
-                failure = id.empty() ? L"No default microphone" : L"Selected microphone not found — pick another";
+                failure = id.empty() ? L"No default microphone" : L"Selected microphone not found — retrying";
                 break;
             }
             name = FriendlyName(dev.p);
@@ -317,10 +317,13 @@ void AudioCapture::RunWasapi(std::wstring id) {
                 if (FAILED(hr) || !m) { failure = HrText(L"GetMixFormat", hr); break; }
                 channels_ = m->nChannels;
                 select = want_ch >= 0 && want_ch < int(m->nChannels);
-                if (want_ch >= 0 && !select)
-                    name += L" \u00B7 ch " + std::to_wstring(want_ch + 1) + L" n/a, using mix";
-                else if (select)
-                    name += L" \u00B7 ch " + std::to_wstring(want_ch + 1);
+                if (want_ch >= 0 && !select) {
+                    // Don't silently put the wrong source on air: fail visibly instead of mixing.
+                    failure = L"Channel " + std::to_wstring(want_ch + 1) + L" not on " + name + L" (has " +
+                              std::to_wstring(m->nChannels) + L")";
+                    break;
+                }
+                if (select) name += L" \u00B7 ch " + std::to_wstring(want_ch + 1);
             }
             if (!select) {
                 WAVEFORMATEX want{};
@@ -362,9 +365,16 @@ void AudioCapture::RunWasapi(std::wstring id) {
             if (onStatus_) onStatus_(true, name);
             std::vector<float> buf;
             HANDLE waits[2] = {stopEvent_, audioEvent};
+            ULONGLONG lastPacket = GetTickCount64();
             for (;;) {
                 DWORD w = WaitForMultipleObjects(2, waits, FALSE, 1000);
                 if (w == WAIT_OBJECT_0) break;
+                // A shared-mode stream delivers packets continuously (silence included); none for
+                // 4 s means the driver stalled (seen with some USB/Dante drivers) -> fail and retry.
+                if (GetTickCount64() - lastPacket > 4000) {
+                    failure = L"No audio from device (stalled) — retrying";
+                    break;
+                }
                 if (w != WAIT_OBJECT_0 + 1 && w != WAIT_TIMEOUT) {
                     failure = L"Audio wait failed";
                     break;
@@ -375,6 +385,7 @@ void AudioCapture::RunWasapi(std::wstring id) {
                     hr = cap->GetNextPacketSize(&packet);
                     if (FAILED(hr)) { broken = true; break; }
                     if (packet == 0) break;
+                    lastPacket = GetTickCount64();
                     BYTE* data = nullptr;
                     UINT32 frames = 0;
                     DWORD flags = 0;
@@ -394,7 +405,7 @@ void AudioCapture::RunWasapi(std::wstring id) {
                     Deliver(buf.data(), buf.size());
                 }
                 if (broken) {
-                    failure = hr == AUDCLNT_E_DEVICE_INVALIDATED ? L"Microphone disconnected — pick another"
+                    failure = hr == AUDCLNT_E_DEVICE_INVALIDATED ? L"Microphone disconnected — retrying"
                                                                   : HrText(L"Capture", hr);
                     break;
                 }

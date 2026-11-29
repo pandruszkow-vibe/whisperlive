@@ -42,8 +42,8 @@ enum : UINT {
     ID_CLEAN_OUTPUT,
     ID_HIDE_TENTATIVE,
     ID_SNAP_BOTTOM,
-    ID_CHAN_MIX = 150,
-    ID_CHAN_BASE = 151,  // 151..182 = channel 1..32
+    ID_CHAN_MIX = 500,
+    ID_CHAN_BASE = 501,  // 501..564 = channel 1..64 (Dante Virtual Soundcard goes to 64)
     ID_BG_BASE = 190,    // 190..193 backgrounds
     ID_LINES_BASE = 195, // 195..199 line limits
     ID_DEV_DEFAULT = 200,
@@ -151,7 +151,7 @@ Settings LoadSettings() {
     s.cleanOutput = RegDword(k, L"CleanOutput", 0) != 0;
     s.hideTentative = RegDword(k, L"HideTentative", 0) != 0;
     s.maxLines = std::clamp<int>(int(RegDword(k, L"MaxLines", 0)), 0, 4);
-    s.channel = std::clamp<int>(int(RegDword(k, L"Channel", 0)) - 1, -1, 31);  // stored +1
+    s.channel = std::clamp<int>(int(RegDword(k, L"Channel", 0)) - 1, -1, 63);  // stored +1
     if (RegDword(k, L"HasRect", 0)) {
         s.hasRect = true;
         s.rect.left = LONG(RegDword(k, L"Left", 0));
@@ -245,7 +245,11 @@ bool KeyedNow() { return g.cfg.background == BG_TRANSPARENT && !g.revealed; }
 COLORREF BgColour() { return g.cfg.background == BG_TRANSPARENT ? (g.revealed ? kBgColours[BG_DARK] : kKey) : kBgColours[g.cfg.background]; }
 
 void ApplyOpacity() {
-    SetLayeredWindowAttributes(g.hwnd, kKey, BYTE(g.cfg.opacity * 255 / 100), LWA_ALPHA | (KeyedNow() ? LWA_COLORKEY : 0));
+    // Keyed backgrounds (black / green / transparent) must stay 100 % opaque, or a keyer
+    // downstream sees the key colour blended with whatever is behind the window.
+    const bool keyBg = g.cfg.background != BG_DARK;
+    BYTE alpha = keyBg ? 255 : BYTE(g.cfg.opacity * 255 / 100);
+    SetLayeredWindowAttributes(g.hwnd, kKey, alpha, LWA_ALPHA | (KeyedNow() ? LWA_COLORKEY : 0));
 }
 
 void SetRevealed(bool r) {
@@ -311,6 +315,7 @@ void AddTray() {
 }
 
 void SaveWindowRect();
+RECT DefaultRect();
 
 // ---------------------------------------------------------------- actions
 void StartCapture() {
@@ -450,18 +455,22 @@ void ShowMenu(POINT pt) {
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(dev), L"Microphone");
 
     HMENU ch = CreatePopupMenu();
-    const int nch = std::min(g.capture.Channels(), 32);
+    const int devCh = std::min(g.capture.Channels(), 64);
+    // Count unknown (device down / not started yet): still offer channels so one can be pre-selected.
+    const int nch = devCh > 0 ? devCh : std::min(64, std::max(8, g.cfg.channel + 1));
     AppendMenuW(ch, MF_STRING | (g.cfg.channel < 0 ? MF_CHECKED : 0), ID_CHAN_MIX, L"Mix all channels");
     if (nch > 1) AppendMenuW(ch, MF_SEPARATOR, 0, nullptr);
     for (int c = 0; nch > 1 && c < nch; ++c) {
         std::wstring t = L"Channel " + std::to_wstring(c + 1);
-        AppendMenuW(ch, MF_STRING | (g.cfg.channel == c ? MF_CHECKED : 0), ID_CHAN_BASE + UINT(c), t.c_str());
+        AppendMenuW(ch, MF_STRING | (g.cfg.channel == c ? MF_CHECKED : 0) | (c % 16 == 0 && c ? MF_MENUBARBREAK : 0),
+                    ID_CHAN_BASE + UINT(c), t.c_str());
     }
-    if (g.cfg.channel >= nch && g.cfg.channel >= 0) {
+    if (devCh > 0 && g.cfg.channel >= devCh) {
         std::wstring t = L"Channel " + std::to_wstring(g.cfg.channel + 1) + L" (not on this device)";
         AppendMenuW(ch, MF_STRING | MF_GRAYED | MF_CHECKED, 0, t.c_str());
     }
-    if (nch <= 1) AppendMenuW(ch, MF_STRING | MF_GRAYED, 0, nch == 1 ? L"(device is mono)" : L"(channel count unknown)");
+    if (devCh == 1) AppendMenuW(ch, MF_STRING | MF_GRAYED, 0, L"(device is mono)");
+    if (devCh == 0) AppendMenuW(ch, MF_STRING | MF_GRAYED, 0, L"(device channel count not known yet)");
     std::wstring chLabel = g.cfg.channel < 0 ? L"Input channel: mix" : L"Input channel: " + std::to_wstring(g.cfg.channel + 1);
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(ch), chLabel.c_str());
 
@@ -496,7 +505,8 @@ void ShowMenu(POINT pt) {
     HMENU disp = CreatePopupMenu();
     AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(bgm), L"Background");
     AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(lines), L"Lines shown");
-    AppendMenuW(disp, MF_POPUP, reinterpret_cast<UINT_PTR>(op), L"Opacity");
+    AppendMenuW(disp, MF_POPUP | (g.cfg.background != BG_DARK ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(op),
+                g.cfg.background != BG_DARK ? L"Opacity (100 % with key backgrounds)" : L"Opacity");
     AppendMenuW(disp, MF_STRING | (g.cfg.cleanOutput ? MF_CHECKED : 0), ID_CLEAN_OUTPUT, L"Clean output (hide status line and meter)");
     AppendMenuW(disp, MF_STRING | (g.cfg.hideTentative ? MF_CHECKED : 0), ID_HIDE_TENTATIVE, L"Final text only (hide grey draft)");
     AppendMenuW(disp, MF_SEPARATOR, 0, nullptr);
@@ -540,7 +550,7 @@ void OnCommand(UINT id) {
         PushOptions();
         return;
     }
-    if (id == ID_CHAN_MIX || (id >= ID_CHAN_BASE && id < ID_CHAN_BASE + 32)) {
+    if (id == ID_CHAN_MIX || (id >= ID_CHAN_BASE && id < ID_CHAN_BASE + 64)) {
         g.cfg.channel = id == ID_CHAN_MIX ? -1 : int(id - ID_CHAN_BASE);
         SaveSettings(g.cfg);
         StartCapture();
@@ -800,6 +810,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCMOUSELEAVE:
             if (!g.inSizeMove) SetRevealed(false);
             return 0;
+        case WM_DISPLAYCHANGE: {
+            // Projector unplugged / resolution changed: keep the window on a visible monitor.
+            RECT r, inter;
+            GetWindowRect(hwnd, &r);
+            HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+            MONITORINFO mi{sizeof(mi)};
+            bool ok = mon && GetMonitorInfoW(mon, &mi) && IntersectRect(&inter, &r, &mi.rcMonitor) &&
+                      (inter.right - inter.left) * (inter.bottom - inter.top) * 2 >= (r.right - r.left) * (r.bottom - r.top);
+            if (!ok) {
+                RECT d = DefaultRect();
+                SetWindowPos(hwnd, HWND_TOPMOST, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOACTIVATE);
+                SaveWindowRect();
+            }
+            return 0;
+        }
         case WM_DPICHANGED: {
             g.dpi = HIWORD(wp);
             RebuildFonts();
@@ -820,7 +845,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_COMMAND: OnCommand(LOWORD(wp)); return 0;
         case WM_TIMER:
-            if (wp == kTimerLevel) {
+            if (wp == kTimerLevel && !g.cfg.cleanOutput) {
                 float l = g.capture.Level();
                 if (std::fabs(l - g.levelShown) > 1e-4f) {
                     g.levelShown = l;
@@ -880,8 +905,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (ev == WM_CONTEXTMENU) p = POINT{short(LOWORD(wp)), short(HIWORD(wp))};  // V4 anchor (keyboard-safe)
                 else GetCursorPos(&p);
                 ShowMenu(p);
-            } else {
-                SetVisible(!IsWindowVisible(hwnd));
+            } else if (!IsWindowVisible(hwnd)) {
+                SetVisible(true);  // left click only ever shows: hiding is a deliberate menu action
             }
             lastAction = GetTickCount();  // after the (modal) menu closes
             return 0;

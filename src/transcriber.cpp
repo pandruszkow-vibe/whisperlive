@@ -4,7 +4,7 @@
 // pending buffer is re-transcribed and shown as tentative text. Text becomes final
 // (committed) when:
 //   * speech is followed by >= 0.8 s of silence  -> commit everything, clear buffer
-//   * the buffer exceeds 12 s and has >= 2 segments -> commit all but the last segment
+//   * the buffer exceeds 8 s and has >= 2 segments -> commit all but the last segment
 //   * the buffer exceeds 25 s (whisper's window is 30 s) -> commit everything
 // A simple adaptive energy gate keeps pure silence away from whisper, which otherwise
 // tends to hallucinate ("Thank you.") on empty input.
@@ -216,6 +216,8 @@ void Transcriber::Worker() {
     double lastStepSec = 0;
     std::string langShown;
     std::string stickyLang;       // language detected for the current utterance (auto mode)
+    double droppedSec = 0;        // audio skipped because inference fell behind real time
+    std::chrono::steady_clock::time_point lagWarnUntil{};
     Options lastOpts;
 
     auto commitText = [&](const std::string& text) {
@@ -245,6 +247,15 @@ void Transcriber::Worker() {
             }
             opts = opts_;
             // move new audio into the working buffer
+            // Live subtitles that run far behind are useless: if inference can't keep up and
+            // more than 8 s piled up, skip to the last 2 s and tell the operator.
+            if (incoming_.size() > size_t(kRate) * 8) {
+                droppedSec += double(incoming_.size() - size_t(kRate) * 2) / kRate;
+                incoming_.erase(incoming_.begin(), incoming_.end() - size_t(kRate) * 2);
+                pending.clear();
+                lastRunSize = 0;
+                lagWarnUntil = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            }
             if (!incoming_.empty()) {
                 pending.insert(pending.end(), incoming_.begin(), incoming_.end());
                 nfCarry.insert(nfCarry.end(), incoming_.begin(), incoming_.end());
@@ -257,15 +268,18 @@ void Transcriber::Worker() {
         }
 
         if (doLoad) {
-            if (ctx) whisper_free(ctx);
-            ctx = nullptr;
+            // Load into a new context; the old one keeps serving if this fails (mid-show safety).
+            whisper_context* nctx = nullptr;
+            std::wstring oldName;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                oldName = modelName_;
+            }
             size_t slash = modelPath.find_last_of(L"\\/");
             std::wstring name = slash == std::wstring::npos ? modelPath : modelPath.substr(slash + 1);
             {
                 std::lock_guard<std::mutex> lk(m_);
-                modelReady_ = false;
                 loading_ = true;
-                modelName_ = name;
                 status_ = L"Loading " + name + L"…";
             }
             Notify();
@@ -280,16 +294,20 @@ void Transcriber::Worker() {
                 whisper_model_loader loader{&fl, &FileLoader::Read, &FileLoader::Eof, &FileLoader::Close};
                 whisper_context_params cp = whisper_context_default_params();
                 cp.use_gpu = true;  // CPU-only builds ignore this
-                ctx = whisper_init_with_params(&loader, cp);  // calls loader.close itself
+                nctx = whisper_init_with_params(&loader, cp);  // calls loader.close itself
             }
             std::wstring err;
             if (!opened) err = L"cannot open file";
-            else if (!ctx) {
+            else if (!nctx) {
                 std::lock_guard<std::mutex> lk(g_logMutex);
                 err = g_lastError.empty() ? L"not a valid whisper.cpp ggml model" : Widen(g_lastError);
             }
             std::wstring backend = L" · CPU";
-            for (size_t di = 0; ctx && di < ggml_backend_dev_count(); ++di) {
+            if (nctx) {
+                if (ctx) whisper_free(ctx);
+                ctx = nctx;
+            }
+            for (size_t di = 0; nctx && di < ggml_backend_dev_count(); ++di) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(di);
                 if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                     const char* d = ggml_backend_dev_description(dev);
@@ -303,15 +321,19 @@ void Transcriber::Worker() {
                 loading_ = false;
                 modelReady_ = ctx != nullptr;
                 multilingual_ = ctx ? whisper_is_multilingual(ctx) != 0 : true;
-                if (!ctx) modelName_.clear();
-                status_ = ctx ? name + (multilingual_ ? L" · multilingual" : L" · English-only") + backend
-                              : L"Model load failed: " + err;
+                if (nctx) modelName_ = name;
+                status_ = nctx ? name + (multilingual_ ? L" · multilingual" : L" · English-only") + backend
+                               : L"Model load failed: " + err + (ctx ? L" — still using " + oldName : L"");
                 tentative_.clear();
             }
             pending.clear();
             lastRunSize = 0;
             pendingBreak = false;
             stickyLang.clear();
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                incoming_.clear();  // audio queued during loading is stale (and isn't "lag")
+            }
             Notify();
             if (!ctx) continue;
         }
@@ -482,7 +504,7 @@ void Transcriber::Worker() {
             stickyLang.clear();
             std::lock_guard<std::mutex> lk(m_);
             tentative_.clear();
-        } else if (n >= size_t(kRate) * 12 && nseg >= 2 && starts[nseg - 1] > 0) {
+        } else if (n >= size_t(kRate) * 8 && nseg >= 2 && starts[nseg - 1] > 0) {
             commitText(join(0, nseg - 1));
             size_t cut = std::min(n, size_t(starts[nseg - 1]) * (kRate / 100));
             pending.erase(pending.begin(), pending.begin() + cut);
@@ -499,6 +521,10 @@ void Transcriber::Worker() {
             swprintf(buf, 200, L"%ls · %hs%ls · step %.2f s · buffer %.1f s", modelName_.c_str(), langShown.c_str(),
                      (opts.translate && multi) ? L"→en" : L"", lastStepSec, double(pending.size()) / kRate);
             status_ = buf;
+            if (std::chrono::steady_clock::now() < lagWarnUntil) {
+                swprintf(buf, 200, L"!! TOO SLOW: skipped %.0f s of audio — use a smaller model or Fast mode · ", droppedSec);
+                status_ = buf + status_;
+            }
         }
         Notify();
     }
