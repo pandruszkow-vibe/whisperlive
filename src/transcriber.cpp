@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "ggml-backend.h"
+#include "textfilter.h"
 #include "whisper.h"
 
 namespace {
@@ -277,7 +279,7 @@ void Transcriber::Worker() {
             if (opened) {
                 whisper_model_loader loader{&fl, &FileLoader::Read, &FileLoader::Eof, &FileLoader::Close};
                 whisper_context_params cp = whisper_context_default_params();
-                cp.use_gpu = false;
+                cp.use_gpu = true;  // CPU-only builds ignore this
                 ctx = whisper_init_with_params(&loader, cp);  // calls loader.close itself
             }
             std::wstring err;
@@ -286,13 +288,23 @@ void Transcriber::Worker() {
                 std::lock_guard<std::mutex> lk(g_logMutex);
                 err = g_lastError.empty() ? L"not a valid whisper.cpp ggml model" : Widen(g_lastError);
             }
+            std::wstring backend = L" · CPU";
+            for (size_t di = 0; ctx && di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    const char* d = ggml_backend_dev_description(dev);
+                    if (!d || !*d) d = ggml_backend_dev_name(dev);
+                    backend = L" · GPU: " + Widen(d ? d : "");
+                    break;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(m_);
                 loading_ = false;
                 modelReady_ = ctx != nullptr;
                 multilingual_ = ctx ? whisper_is_multilingual(ctx) != 0 : true;
                 if (!ctx) modelName_.clear();
-                status_ = ctx ? name + (multilingual_ ? L" · multilingual" : L" · English-only")
+                status_ = ctx ? name + (multilingual_ ? L" · multilingual" : L" · English-only") + backend
                               : L"Model load failed: " + err;
                 tentative_.clear();
             }
@@ -434,9 +446,22 @@ void Transcriber::Worker() {
         std::vector<int64_t> starts(nseg);
         for (int i = 0; i < nseg; ++i) {
             const char* t = whisper_full_get_segment_text(ctx, i);
-            bool keep = t && !IsNoise(t) && whisper_full_get_segment_no_speech_prob(ctx, i) < 0.6f;
-            texts[i] = keep ? t : "";
-            starts[i] = whisper_full_get_segment_t0(ctx, i);  // 10 ms units
+            const float nsp = whisper_full_get_segment_no_speech_prob(ctx, i);
+            const int64_t st0 = whisper_full_get_segment_t0(ctx, i), st1 = whisper_full_get_segment_t1(ctx, i);
+            bool keep = t && !IsNoise(t) && nsp < 0.6f;
+            if (keep && textfilter::IsHallucinationPhrase(t)) {
+                // stock phrase: only drop when the audio under it is quiet or whisper doubts speech
+                size_t a = size_t(std::max<int64_t>(0, st0)) * (kRate / 100);
+                size_t b = size_t(std::max<int64_t>(0, st1)) * (kRate / 100);
+                a = std::min(a, n);
+                b = std::min(b, n);
+                double acc = 0;
+                for (size_t k = a; k < b; ++k) acc += double(pending[k]) * pending[k];
+                const float rms = b > a ? float(std::sqrt(acc / double(b - a))) : 0.0f;
+                if (rms < 1.5f * voiceThr || nsp > 0.3f) keep = false;
+            }
+            texts[i] = keep ? textfilter::CollapseRepetition(t) : "";
+            starts[i] = st0;  // 10 ms units
         }
         auto join = [&](int from, int to) {
             std::string s;
