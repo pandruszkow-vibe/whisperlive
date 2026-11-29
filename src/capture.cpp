@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
@@ -91,8 +92,10 @@ struct Biquad {
 // Interleaved PCM/float of any common layout -> 16 kHz mono float.
 class Converter {
 public:
-    bool Configure(const WAVEFORMATEX* wf) {
+    // select: -1 = average all channels; 0..N-1 = take only that channel (out of range -> average)
+    bool Configure(const WAVEFORMATEX* wf, int select = -1) {
         channels_ = wf->nChannels;
+        select_ = (select >= 0 && select < channels_) ? select : -1;
         rate_ = int(wf->nSamplesPerSec);
         if (channels_ < 1 || rate_ < 1000 || wf->nBlockAlign == 0) return false;
         bytesPerSample_ = wf->nBlockAlign / channels_;
@@ -115,9 +118,14 @@ public:
     }
     void Process(const BYTE* data, size_t frames, std::vector<float>& out) {
         for (size_t f = 0; f < frames; ++f) {
-            float sum = 0;
-            for (int c = 0; c < channels_; ++c) sum += Sample(data + (f * channels_ + c) * bytesPerSample_);
-            float x = sum / channels_;
+            float x;
+            if (select_ >= 0) {
+                x = Sample(data + (f * channels_ + select_) * bytesPerSample_);
+            } else {
+                float sum = 0;
+                for (int c = 0; c < channels_; ++c) sum += Sample(data + (f * channels_ + c) * bytesPerSample_);
+                x = sum / channels_;
+            }
             if (filter_) x = lp2_.Run(lp1_.Run(x));
             // linear interpolation between prev_ and x
             while (t_ <= 1.0) {
@@ -157,7 +165,7 @@ public:
     size_t BlockAlign() const { return size_t(bytesPerSample_) * channels_; }
 
 private:
-    int channels_ = 1, rate_ = kRate, bytesPerSample_ = 4;
+    int channels_ = 1, select_ = -1, rate_ = kRate, bytesPerSample_ = 4;
     bool isFloat_ = true, filter_ = false;
     double step_ = 1, t_ = 0;
     float prev_ = 0;
@@ -223,11 +231,13 @@ std::vector<CaptureDevice> EnumerateCaptureDevices() {
     return out;
 }
 
-void AudioCapture::Start(const std::wstring& deviceId, SamplesFn onSamples, StatusFn onStatus) {
+void AudioCapture::Start(const std::wstring& deviceId, int channel, SamplesFn onSamples, StatusFn onStatus) {
     Stop();
     onSamples_ = std::move(onSamples);
     onStatus_ = std::move(onStatus);
     level_ = 0;
+    channels_ = 0;
+    channel_ = channel < 0 ? -1 : channel;
     {
         std::lock_guard<std::mutex> lk(idMutex_);
         currentId_ = deviceId;
@@ -274,6 +284,9 @@ void AudioCapture::RunWasapi(std::wstring id) {
         Com<IAudioCaptureClient> cap;
         Converter conv;
         bool direct = false;
+        std::unique_ptr<WAVEFORMATEX, void (*)(WAVEFORMATEX*)> mix(nullptr, [](WAVEFORMATEX* p) { CoTaskMemFree(p); });
+        const int want_ch = channel_;
+        bool select = false;
 
         do {
             hr = CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, kIID_IMMDeviceEnumerator, en.PutVoid());
@@ -296,30 +309,43 @@ void AudioCapture::RunWasapi(std::wstring id) {
             const REFERENCE_TIME bufferDuration = 2000000;  // 200 ms
             hr = dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, client.PutVoid());
             if (FAILED(hr)) { failure = HrText(L"Activate", hr); break; }
-            WAVEFORMATEX want{};
-            want.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-            want.nChannels = 1;
-            want.nSamplesPerSec = kRate;
-            want.wBitsPerSample = 32;
-            want.nBlockAlign = 4;
-            want.nAvgBytesPerSec = kRate * 4;
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                                        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                    bufferDuration, 0, &want, nullptr);
-            direct = SUCCEEDED(hr);
+            {
+                // Learn the native channel count (valid before Initialize on the same client).
+                WAVEFORMATEX* m = nullptr;
+                hr = client->GetMixFormat(&m);
+                mix.reset(m);
+                if (FAILED(hr) || !m) { failure = HrText(L"GetMixFormat", hr); break; }
+                channels_ = m->nChannels;
+                select = want_ch >= 0 && want_ch < int(m->nChannels);
+                if (want_ch >= 0 && !select)
+                    name += L" \u00B7 ch " + std::to_wstring(want_ch + 1) + L" n/a, using mix";
+                else if (select)
+                    name += L" \u00B7 ch " + std::to_wstring(want_ch + 1);
+            }
+            if (!select) {
+                WAVEFORMATEX want{};
+                want.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+                want.nChannels = 1;
+                want.nSamplesPerSec = kRate;
+                want.wBitsPerSample = 32;
+                want.nBlockAlign = 4;
+                want.nAvgBytesPerSec = kRate * 4;
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                        bufferDuration, 0, &want, nullptr);
+                direct = SUCCEEDED(hr);
+            }
             if (!direct) {
-                // Fallback: native mix format, convert ourselves. A failed Initialize leaves the
-                // client unusable, so activate a fresh one.
-                hr = dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, client.PutVoid());
-                if (FAILED(hr)) { failure = HrText(L"Activate", hr); break; }
-                WAVEFORMATEX* mix = nullptr;
-                hr = client->GetMixFormat(&mix);
-                if (FAILED(hr) || !mix) { failure = HrText(L"GetMixFormat", hr); break; }
-                bool ok = conv.Configure(mix);
-                hr = ok ? client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufferDuration, 0, mix, nullptr)
+                // Native mix format, convert (and optionally channel-select) ourselves. A failed
+                // Initialize leaves the client unusable, so activate a fresh one.
+                if (!select) {
+                    hr = dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, client.PutVoid());
+                    if (FAILED(hr)) { failure = HrText(L"Activate", hr); break; }
+                }
+                bool ok = conv.Configure(mix.get(), select ? want_ch : -1);
+                hr = ok ? client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufferDuration, 0, mix.get(), nullptr)
                         : E_FAIL;
-                CoTaskMemFree(mix);
                 if (!ok) { failure = L"Unsupported device sample format"; break; }
                 if (FAILED(hr)) { failure = HrText(L"Initialize", hr); break; }
             }
@@ -418,7 +444,7 @@ void AudioCapture::RunWav(std::wstring path) {
         fmtCopy.resize(std::max<size_t>(fmtLen, sizeof(WAVEFORMATEXTENSIBLE)), 0);
         auto* wf = reinterpret_cast<WAVEFORMATEX*>(fmtCopy.data());
         if (fmtLen < 18) wf->cbSize = 0;
-        if (!data || !conv.Configure(wf)) failure = L"Unsupported WAV format";
+        if (!data || !conv.Configure(wf, channel_)) failure = L"Unsupported WAV format";
     } else {
         failure = L"Cannot read WAV file";
     }
@@ -427,10 +453,14 @@ void AudioCapture::RunWav(std::wstring path) {
         return;
     }
     auto* wf = reinterpret_cast<WAVEFORMATEX*>(fmtCopy.data());
+    channels_ = wf->nChannels;
     size_t frames = dataLen / wf->nBlockAlign;
     size_t chunk = wf->nSamplesPerSec / 10;  // 100 ms
     size_t slash = path.find_last_of(L"\\/");
-    if (onStatus_) onStatus_(true, L"WAV: " + (slash == std::wstring::npos ? path : path.substr(slash + 1)));
+    std::wstring wname = L"WAV: " + (slash == std::wstring::npos ? path : path.substr(slash + 1));
+    if (channel_ >= 0 && channel_ < int(wf->nChannels)) wname += L" \u00B7 ch " + std::to_wstring(channel_ + 1);
+    else if (channel_ >= 0) wname += L" \u00B7 ch " + std::to_wstring(channel_ + 1) + L" n/a, using mix";
+    if (onStatus_) onStatus_(true, wname);
     std::vector<float> buf;
     size_t pos = 0;
     while (WaitForSingleObject(stopEvent_, 100) == WAIT_TIMEOUT) {
