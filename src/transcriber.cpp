@@ -218,6 +218,9 @@ void Transcriber::Worker() {
     std::string stickyLang;       // language detected for the current utterance (auto mode)
     double droppedSec = 0;        // audio skipped because inference fell behind real time
     std::chrono::steady_clock::time_point lagWarnUntil{};
+    std::wstring backendLabel;    // " · GPU: <name>" or " · CPU", kept in every status line
+    std::wstring loadError;       // shown for 60 s after a failed model load
+    std::chrono::steady_clock::time_point loadErrorUntil{};
     Options lastOpts;
 
     auto commitText = [&](const std::string& text) {
@@ -315,6 +318,13 @@ void Transcriber::Worker() {
                     backend = L" · GPU: " + Widen(d ? d : "");
                     break;
                 }
+            }
+            if (nctx) {
+                backendLabel = backend;
+                loadError.clear();
+            } else {
+                loadError = L"!! Model load failed: " + err + (ctx ? L" (still using " + oldName + L")" : L"");
+                loadErrorUntil = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             }
             {
                 std::lock_guard<std::mutex> lk(m_);
@@ -518,9 +528,11 @@ void Transcriber::Worker() {
         {
             wchar_t buf[200];
             std::lock_guard<std::mutex> lk(m_);
-            swprintf(buf, 200, L"%ls · %hs%ls · step %.2f s · buffer %.1f s", modelName_.c_str(), langShown.c_str(),
-                     (opts.translate && multi) ? L"→en" : L"", lastStepSec, double(pending.size()) / kRate);
+            swprintf(buf, 200, L"%ls · %hs%ls · step %.2f s · buffer %.1f s%ls", modelName_.c_str(), langShown.c_str(),
+                     (opts.translate && multi) ? L"→en" : L"", lastStepSec, double(pending.size()) / kRate,
+                     backendLabel.c_str());
             status_ = buf;
+            if (!loadError.empty() && std::chrono::steady_clock::now() < loadErrorUntil) status_ = loadError + L" · " + status_;
             if (std::chrono::steady_clock::now() < lagWarnUntil) {
                 swprintf(buf, 200, L"!! TOO SLOW: skipped %.0f s of audio — use a smaller model or Fast mode · ", droppedSec);
                 status_ = buf + status_;
