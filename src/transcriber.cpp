@@ -216,6 +216,7 @@ void Transcriber::Worker() {
     double lastStepSec = 0;
     std::string langShown;
     std::string stickyLang;       // language detected for the current utterance (auto mode)
+    std::string candidateLang;    // previous detection; locked in only when the next one agrees
     double droppedSec = 0;        // audio skipped because inference fell behind real time
     std::chrono::steady_clock::time_point lagWarnUntil{};
     std::wstring backendLabel;    // " · GPU: <name>" or " · CPU", kept in every status line
@@ -340,6 +341,7 @@ void Transcriber::Worker() {
             lastRunSize = 0;
             pendingBreak = false;
             stickyLang.clear();
+            candidateLang.clear();
             {
                 std::lock_guard<std::mutex> lk(m_);
                 incoming_.clear();  // audio queued during loading is stale (and isn't "lag")
@@ -348,9 +350,11 @@ void Transcriber::Worker() {
             if (!ctx) continue;
         }
         if (opts.language != lastOpts.language || opts.translate != lastOpts.translate) stickyLang.clear();
+            candidateLang.clear();
         lastOpts = opts;
         if (doReset) {
             stickyLang.clear();
+            candidateLang.clear();
             pending.clear();
             lastRunSize = 0;
             pendingBreak = false;
@@ -446,7 +450,10 @@ void Transcriber::Worker() {
         wp.single_segment = false;
         wp.suppress_blank = true;
         wp.suppress_nst = true;
-        wp.temperature_inc = 0.0f;  // no slow temperature fallback in live mode
+        // No temperature fallback: on a slow machine its retries triple the step time on exactly
+        // the bad stretches, the backlog trips the lag guard and whole utterances are dropped
+        // (seen in testing). Degenerate loops are cut by textfilter::CollapseCharLoops instead.
+        wp.temperature_inc = 0.0f;
         const bool multi = whisper_is_multilingual(ctx) != 0;
         wp.translate = multi && opts.translate;
         // "auto" makes whisper.cpp run a separate language-detection encoder pass on every
@@ -492,7 +499,7 @@ void Transcriber::Worker() {
                 const float rms = b > a ? float(std::sqrt(acc / double(b - a))) : 0.0f;
                 if (rms < 1.5f * voiceThr || nsp > 0.3f) keep = false;
             }
-            texts[i] = keep ? textfilter::CollapseRepetition(t) : "";
+            texts[i] = keep ? textfilter::CollapseRepetition(textfilter::CollapseCharLoops(t)) : "";
             starts[i] = st0;  // 10 ms units
         }
         auto join = [&](int from, int to) {
@@ -502,7 +509,12 @@ void Transcriber::Worker() {
         };
         const char* lang = whisper_lang_str(whisper_full_lang_id(ctx));
         langShown = lang ? lang : "";
-        if (autoLang && stickyLang.empty() && n >= size_t(kRate) * 3 && lang) stickyLang = lang;  // >= 3 s: more reliable
+        // Lock the language only when two consecutive detections (the later on >= 3 s of audio)
+        // agree: small models often misdetect the first second or two (Polish heard as German).
+        if (autoLang && stickyLang.empty() && lang) {
+            if (n >= size_t(kRate) * 3 && candidateLang == lang) stickyLang = lang;
+            else candidateLang = lang;
+        }
 
         lastRunSize = n;
         if (silenceEnd || n >= size_t(kRate) * 25) {
@@ -512,6 +524,7 @@ void Transcriber::Worker() {
             pendingBreak = silenceEnd;
             carrySilence = silenceEnd ? trailingQuiet * kFrame : 0;
             stickyLang.clear();
+            candidateLang.clear();
             std::lock_guard<std::mutex> lk(m_);
             tentative_.clear();
         } else if (n >= size_t(kRate) * 8 && nseg >= 2 && starts[nseg - 1] > 0) {

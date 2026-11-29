@@ -144,4 +144,31 @@ inline std::string CollapseRepetition(const std::string& text) {
     return text;
 }
 
+// Character-level loop guard: a unit of 2..8 bytes repeated >= 6 times (or one byte >= 12 times)
+// ("1-1-1-1-1-…", "7.1.1.1.1…", "ha ha ha…" without spaces) is cut to one occurrence.
+// Byte-based but UTF-8 safe: a unit must start on a character boundary and the cut keeps
+// whole units, so multi-byte characters are never split.
+inline std::string CollapseCharLoops(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        bool collapsed = false;
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) {
+            for (size_t u = 1; u <= 8 && i + u * 6 <= s.size(); ++u) {
+                size_t reps = 1;
+                while (i + (reps + 1) * u <= s.size() && s.compare(i + reps * u, u, s, i, u) == 0) ++reps;
+                if (reps >= (u == 1 ? 12u : 6u)) {  // single chars need a longer run: "1000000" is a number
+                    out.append(s, i, u);
+                    i += reps * u;
+                    collapsed = true;
+                    break;
+                }
+            }
+        }
+        if (!collapsed) out += s[i++];
+    }
+    return out;
+}
+
 }  // namespace textfilter
