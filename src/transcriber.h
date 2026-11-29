@@ -16,6 +16,8 @@ public:
         bool translate = false;          // translate to English
         bool fast = false;               // shrink encoder audio context to the buffered length
         bool usePrompt = false;          // condition decoding on the tail of the committed text
+        std::string prefillEn;           // UTF-8 text fed to whisper as initial prompt when decoding English
+        std::string prefillPl;           // same, for Polish (vocabulary, names, diacritics)
     };
     struct View {
         std::wstring committed;  // tail of the final transcript (display-sized)

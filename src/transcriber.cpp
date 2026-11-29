@@ -58,6 +58,17 @@ std::string TailForPrompt(const std::string& s, size_t maxBytes) {
     return start == std::string::npos ? std::string() : s.substr(start + 1);
 }
 
+
+// Picks "pl" or "en" for the buffer from whisper's language logits (empty on failure).
+std::string DetectPlEn(whisper_context* ctx, const float* pcm, int n, int threads) {
+    if (whisper_pcm_to_mel(ctx, pcm, n, threads) != 0) return {};
+    std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+    if (whisper_lang_auto_detect(ctx, 0, threads, probs.data()) < 0) return {};
+    const int en = whisper_lang_id("en"), pl = whisper_lang_id("pl");
+    if (en < 0 || pl < 0) return {};
+    return probs[pl] > probs[en] ? "pl" : "en";
+}
+
 // Model file read through _wfopen so non-ASCII paths work.
 struct FileLoader {
     FILE* f = nullptr;
@@ -349,8 +360,10 @@ void Transcriber::Worker() {
             Notify();
             if (!ctx) continue;
         }
-        if (opts.language != lastOpts.language || opts.translate != lastOpts.translate) stickyLang.clear();
+        if (opts.language != lastOpts.language || opts.translate != lastOpts.translate) {
+            stickyLang.clear();
             candidateLang.clear();
+        }
         lastOpts = opts;
         if (doReset) {
             stickyLang.clear();
@@ -459,17 +472,29 @@ void Transcriber::Worker() {
         // "auto" makes whisper.cpp run a separate language-detection encoder pass on every
         // call; detect once per utterance and reuse the result until the next silence commit.
         const bool autoLang = multi && opts.language == "auto";
-        wp.language = !multi ? "en" : (autoLang && !stickyLang.empty() ? stickyLang.c_str() : opts.language.c_str());
+        // Languages are restricted to Polish and English. whisper.cpp can't restrict auto-detect,
+        // so until the language is locked we score the two ourselves from the language logits.
+        std::string runLang = !multi ? "en" : (opts.language == "pl" ? "pl" : "en");
+        if (autoLang) {
+            if (!stickyLang.empty()) runLang = stickyLang;
+            else {
+                runLang = DetectPlEn(ctx, pending.data(), int(n), wp.n_threads);
+                if (runLang.empty()) runLang = candidateLang.empty() ? "en" : candidateLang;
+            }
+        }
+        wp.language = runLang.c_str();
         wp.detect_language = false;
         wp.abort_callback = &Transcriber::AbortCallback;
         wp.abort_callback_user_data = this;
         if (opts.fast) wp.audio_ctx = std::min(1500, int(n * 50 / kRate) + 128);  // 1 ctx unit = 20 ms
-        std::string prompt;
-        {
+        // Prompt = user prefill for this language, then (optionally) the tail of the committed text.
+        std::string prompt = runLang == "pl" ? opts.prefillPl : opts.prefillEn;
+        if (opts.usePrompt) {
             std::lock_guard<std::mutex> lk(m_);
-            prompt = TailForPrompt(committed_, 200);
+            std::string tail = TailForPrompt(committed_, 200);
+            if (!tail.empty()) prompt += (prompt.empty() || prompt.back() == ' ' ? "" : " ") + tail;
         }
-        if (!prompt.empty() && opts.usePrompt) wp.initial_prompt = prompt.c_str();
+        if (!prompt.empty()) wp.initial_prompt = prompt.c_str();
 
         auto t0 = std::chrono::steady_clock::now();
         // On the final (silence) run, feed only ~0.2 s of the trailing silence: long silent
@@ -507,8 +532,8 @@ void Transcriber::Worker() {
             for (int i = from; i < to; ++i) s += texts[i];
             return s;
         };
-        const char* lang = whisper_lang_str(whisper_full_lang_id(ctx));
-        langShown = lang ? lang : "";
+        const char* lang = runLang.c_str();
+        langShown = runLang;
         // Lock the language only when two consecutive detections (the later on >= 3 s of audio)
         // agree: small models often misdetect the first second or two (Polish heard as German).
         if (autoLang && stickyLang.empty() && lang) {

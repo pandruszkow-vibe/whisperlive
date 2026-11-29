@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "capture.h"
+#include "dialogs.h"
 #include "icon.h"
 #include "transcriber.h"
 
@@ -23,6 +24,7 @@ constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE = WM_APP + 2;
 constexpr UINT WM_APP_CAPTURE = WM_APP + 3;
 constexpr UINT WM_APP_FIRSTRUN = WM_APP + 4;
+constexpr UINT WM_APP_TESTDLG = WM_APP + 5;  // test hook: open a settings dialog
 constexpr UINT_PTR kTimerLevel = 1;
 constexpr UINT_PTR kTimerTestExit = 2;
 constexpr UINT_PTR kTimerDevice = 3;  // follows the system default mic / retries a lost device
@@ -42,6 +44,8 @@ enum : UINT {
     ID_CLEAN_OUTPUT,
     ID_HIDE_TENTATIVE,
     ID_SNAP_BOTTOM,
+    ID_DISPLAY_DLG,
+    ID_PREFILL_DLG,
     ID_CHAN_MIX = 500,
     ID_CHAN_BASE = 501,  // 501..564 = channel 1..64 (Dante Virtual Soundcard goes to 64)
     ID_BG_BASE = 190,    // 190..193 backgrounds
@@ -56,12 +60,11 @@ struct Lang {
     const char* code;
     const wchar_t* name;
 };
+// Deliberately only Polish and English. "auto" chooses between exactly these two.
 const Lang kLangs[] = {
-    {"auto", L"Auto-detect"}, {"en", L"English"},    {"pl", L"Polish"},     {"de", L"German"},
-    {"fr", L"French"},        {"es", L"Spanish"},    {"it", L"Italian"},    {"pt", L"Portuguese"},
-    {"nl", L"Dutch"},         {"uk", L"Ukrainian"},  {"ru", L"Russian"},    {"cs", L"Czech"},
-    {"sv", L"Swedish"},       {"tr", L"Turkish"},    {"ar", L"Arabic"},     {"hi", L"Hindi"},
-    {"ja", L"Japanese"},      {"ko", L"Korean"},     {"zh", L"Chinese"},
+    {"auto", L"Auto (Polish / English)"},
+    {"en", L"English"},
+    {"pl", L"Polish (Polski)"},
 };
 const int kOpacities[] = {100, 90, 80, 70, 60, 50};
 
@@ -81,7 +84,8 @@ struct Settings {
     bool translate = false;
     bool fast = false;
     bool usePrompt = false;  // A/B: prompt-on lost an utterance start once in 12 runs; loops occur either way
-    int fontPt = 18;
+    DisplayCfg disp;             // font, size, colours, outline, alignment, line gap
+    std::wstring prefillEn, prefillPl;  // initial prompt per language (names, jargon, spelling)
     int opacity = 90;
     int background = BG_DARK;
     bool cleanOutput = false;    // hide status line + level meter (program feed)
@@ -144,7 +148,18 @@ Settings LoadSettings() {
     s.translate = RegDword(k, L"Translate", 0) != 0;
     s.fast = RegDword(k, L"Fast", 0) != 0;
     s.usePrompt = RegDword(k, L"UsePrompt", 0) != 0;
-    s.fontPt = std::clamp<int>(int(RegDword(k, L"FontPt", 18)), 8, 96);
+    s.disp.pt = std::clamp<int>(int(RegDword(k, L"FontPt", 18)), 8, 160);
+    s.disp.font = RegStr(k, L"FontName", L"Candara");
+    if (s.disp.font.empty()) s.disp.font = L"Candara";
+    s.disp.bold = RegDword(k, L"FontBold", 1) != 0;
+    s.disp.text = COLORREF(RegDword(k, L"ColText", RGB(255, 255, 255)) & 0xFFFFFF);
+    s.disp.draft = COLORREF(RegDword(k, L"ColDraft", RGB(175, 175, 182)) & 0xFFFFFF);
+    s.disp.outline = COLORREF(RegDword(k, L"ColOutline", RGB(0, 0, 0)) & 0xFFFFFF);
+    s.disp.outlinePct = std::clamp<int>(int(RegDword(k, L"OutlinePct", 8)), 0, 25);
+    s.disp.align = std::clamp<int>(int(RegDword(k, L"Align", 0)), 0, 2);
+    s.disp.lineGapPct = std::clamp<int>(int(RegDword(k, L"LineGapPct", 0)), 0, 100);
+    s.prefillEn = RegStr(k, L"PrefillEn", L"");
+    s.prefillPl = RegStr(k, L"PrefillPl", L"");
     s.opacity = std::clamp<int>(int(RegDword(k, L"Opacity", 90)), 30, 100);
     s.visible = RegDword(k, L"Visible", 1) != 0;
     s.background = std::clamp<int>(int(RegDword(k, L"Background", BG_DARK)), 0, BG_COUNT - 1);
@@ -173,7 +188,17 @@ void SaveSettings(const Settings& s) {
     RegPutDword(k, L"Translate", s.translate);
     RegPutDword(k, L"Fast", s.fast);
     RegPutDword(k, L"UsePrompt", s.usePrompt);
-    RegPutDword(k, L"FontPt", DWORD(s.fontPt));
+    RegPutDword(k, L"FontPt", DWORD(s.disp.pt));
+    RegPutStr(k, L"FontName", s.disp.font);
+    RegPutDword(k, L"FontBold", s.disp.bold);
+    RegPutDword(k, L"ColText", s.disp.text);
+    RegPutDword(k, L"ColDraft", s.disp.draft);
+    RegPutDword(k, L"ColOutline", s.disp.outline);
+    RegPutDword(k, L"OutlinePct", DWORD(s.disp.outlinePct));
+    RegPutDword(k, L"Align", DWORD(s.disp.align));
+    RegPutDword(k, L"LineGapPct", DWORD(s.disp.lineGapPct));
+    RegPutStr(k, L"PrefillEn", s.prefillEn);
+    RegPutStr(k, L"PrefillPl", s.prefillPl);
     RegPutDword(k, L"Opacity", DWORD(s.opacity));
     RegPutDword(k, L"Visible", s.visible);
     RegPutDword(k, L"Background", DWORD(s.background));
@@ -225,11 +250,11 @@ int Scale(int v) { return MulDiv(v, int(g.dpi), 96); }
 void RebuildFonts() {
     if (g.fontText) DeleteObject(g.fontText);
     if (g.fontStatus) DeleteObject(g.fontStatus);
-    // Candara (ships with Windows Vista and later); GDI substitutes a similar face if it is missing.
-    // Greyscale anti-aliasing: ClearType colour fringes look wrong against a black outline.
-    g.fontText = CreateFontW(-MulDiv(g.cfg.fontPt, int(g.dpi), 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                             DEFAULT_PITCH | FF_SWISS, L"Candara");
+    // Default Candara (ships with Windows Vista and later); GDI substitutes a similar face if the
+    // chosen one is missing. Greyscale anti-aliasing: ClearType colour fringes look wrong against an outline.
+    g.fontText = CreateFontW(-MulDiv(g.cfg.disp.pt, int(g.dpi), 72), 0, 0, 0, g.cfg.disp.bold ? FW_BOLD : FW_NORMAL, FALSE,
+                             FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                             DEFAULT_PITCH | FF_SWISS, g.cfg.disp.font.c_str());
     g.fontStatus = CreateFontW(-MulDiv(9, int(g.dpi), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
                                L"Segoe UI");
@@ -317,6 +342,11 @@ void AddTray() {
 void SaveWindowRect();
 RECT DefaultRect();
 
+int OutlinePx(int lineH) {
+    return g.cfg.disp.outlinePct == 0 ? 0 : std::max(2, int(std::lround(lineH * g.cfg.disp.outlinePct / 100.0)));
+}
+int LineGapPx(int lineH) { return int(std::lround(lineH * g.cfg.disp.lineGapPct / 100.0)); }
+
 // ---------------------------------------------------------------- actions
 void StartCapture() {
     g.capture.Stop();
@@ -339,6 +369,14 @@ void PushOptions() {
     o.translate = g.cfg.translate;
     o.fast = g.cfg.fast;
     o.usePrompt = g.cfg.usePrompt;
+    auto flat = [](std::wstring w) {
+        for (auto& c : w)
+            if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+        size_t a = w.find_first_not_of(L' '), b = w.find_last_not_of(L' ');
+        return a == std::wstring::npos ? std::string() : Narrow(w.substr(a, b - a + 1));
+    };
+    o.prefillEn = flat(g.cfg.prefillEn);
+    o.prefillPl = flat(g.cfg.prefillPl);
     g.tr->SetOptions(o);
 }
 
@@ -420,9 +458,10 @@ void SnapToBottom() {
     SelectObject(dc, old);
     ReleaseDC(g.hwnd, dc);
     int lines = g.cfg.maxLines ? g.cfg.maxLines : 3;
-    int outline = std::max(2, int(std::lround(tm.tmHeight * 0.075)));
+    int outline = OutlinePx(tm.tmHeight);
+    int gap = LineGapPx(tm.tmHeight);
     int chrome = g.cfg.cleanOutput ? Scale(12) : Scale(6) + sm.tmHeight + Scale(6);
-    int h = chrome + lines * tm.tmHeight + Scale(12) + outline;
+    int h = chrome + lines * tm.tmHeight + (lines - 1) * gap + Scale(12) + outline;
     RECT wa = mi.rcWork;
     int margin = Scale(16);
     SetWindowPos(g.hwnd, HWND_TOPMOST, wa.left + margin, wa.bottom - h - margin, (wa.right - wa.left) - 2 * margin, h,
@@ -486,6 +525,10 @@ void ShowMenu(POINT pt) {
     AppendMenuW(m, MF_STRING | multiFlag | (g.cfg.translate ? MF_CHECKED : 0), ID_TRANSLATE, L"Translate to English");
     AppendMenuW(m, MF_STRING | (g.cfg.fast ? MF_CHECKED : 0), ID_FAST, L"Fast mode (lower latency, less accurate)");
     AppendMenuW(m, MF_STRING | (g.cfg.usePrompt ? MF_CHECKED : 0), ID_USE_PROMPT, L"Use previous text as context");
+    {
+        const bool has = !g.cfg.prefillEn.empty() || !g.cfg.prefillPl.empty();
+        AppendMenuW(m, MF_STRING | (has ? MF_CHECKED : 0), ID_PREFILL_DLG, L"Prefill (initial prompt)…");
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
     HMENU op = CreatePopupMenu();
@@ -510,6 +553,7 @@ void ShowMenu(POINT pt) {
     AppendMenuW(disp, MF_STRING | (g.cfg.cleanOutput ? MF_CHECKED : 0), ID_CLEAN_OUTPUT, L"Clean output (hide status line and meter)");
     AppendMenuW(disp, MF_STRING | (g.cfg.hideTentative ? MF_CHECKED : 0), ID_HIDE_TENTATIVE, L"Final text only (hide grey draft)");
     AppendMenuW(disp, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(disp, MF_STRING, ID_DISPLAY_DLG, L"Font, colours, outline, alignment…");
     AppendMenuW(disp, MF_STRING, ID_FONT_BIGGER, L"Larger text\tCtrl+Wheel");
     AppendMenuW(disp, MF_STRING, ID_FONT_SMALLER, L"Smaller text");
     AppendMenuW(disp, MF_STRING, ID_SNAP_BOTTOM, L"Snap to bottom of this monitor");
@@ -596,9 +640,30 @@ void OnCommand(UINT id) {
             InvalidateRect(g.hwnd, nullptr, FALSE);
             break;
         case ID_SNAP_BOTTOM: SnapToBottom(); break;
+        case ID_DISPLAY_DLG: {
+            DisplayCfg c = g.cfg.disp;
+            auto apply = [](const DisplayCfg& d) {
+                g.cfg.disp = d;
+                RebuildFonts();
+                InvalidateRect(g.hwnd, nullptr, FALSE);
+            };
+            EditDisplayDialog(g.hwnd, g.dpi, c, apply);  // cancel re-applies the old settings
+            SaveSettings(g.cfg);
+            break;
+        }
+        case ID_PREFILL_DLG: {
+            std::wstring en = g.cfg.prefillEn, pl = g.cfg.prefillPl;
+            if (EditPrefillDialog(g.hwnd, g.dpi, en, pl)) {
+                g.cfg.prefillEn = en;
+                g.cfg.prefillPl = pl;
+                SaveSettings(g.cfg);
+                PushOptions();
+            }
+            break;
+        }
         case ID_FONT_BIGGER:
         case ID_FONT_SMALLER:
-            g.cfg.fontPt = std::clamp(g.cfg.fontPt + (id == ID_FONT_BIGGER ? 2 : -2), 8, 96);
+            g.cfg.disp.pt = std::clamp(g.cfg.disp.pt + (id == ID_FONT_BIGGER ? 2 : -2), 8, 160);
             RebuildFonts();
             SaveSettings(g.cfg);
             InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -619,6 +684,45 @@ void DrawLevelBar(HDC dc, int w, bool capRunning) {
     HBRUSH barBrush = CreateSolidBrush(capRunning ? (frac > 0.92f ? RGB(230, 80, 60) : RGB(70, 190, 110)) : RGB(90, 90, 90));
     FillRect(dc, &bar, barBrush);
     DeleteObject(barBrush);
+}
+
+// Greedy word wrap. Returns [begin,end) spans into `t`; leading/trailing spaces of a line are dropped,
+// '\n' always breaks (an empty paragraph yields an empty span, i.e. a blank line).
+struct LineSpan {
+    size_t b, e;
+};
+std::vector<LineSpan> WrapLines(HDC dc, const std::wstring& t, int maxW) {
+    std::vector<LineSpan> out;
+    const size_t n = t.size();
+    size_t i = 0;
+    for (;;) {
+        size_t pe = t.find(L'\n', i);
+        if (pe == std::wstring::npos) pe = n;
+        size_t q = i;
+        while (q < pe && t[q] == L' ') ++q;
+        if (q >= pe) {
+            out.push_back({pe, pe});
+        } else {
+            size_t ls = q, le = q;
+            while (q < pe) {
+                size_t we = q;
+                while (we < pe && t[we] != L' ') ++we;
+                SIZE sz{0, 0};
+                GetTextExtentPoint32W(dc, t.c_str() + ls, int(we - ls), &sz);
+                if (sz.cx > maxW && le > ls) {
+                    out.push_back({ls, le});
+                    ls = q;
+                }
+                le = we;
+                q = we;
+                while (q < pe && t[q] == L' ') ++q;
+            }
+            out.push_back({ls, le});
+        }
+        if (pe >= n) break;
+        i = pe + 1;
+    }
+    return out;
 }
 
 void Paint(HWND hwnd) {
@@ -695,31 +799,63 @@ void Paint(HWND hwnd) {
         committed.clear();
     }
     if (area.right > area.left && area.bottom > area.top) {
-        const UINT fmt = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_LEFT;
         TEXTMETRICW ttm;
         GetTextMetricsW(dc, &ttm);
-        const int outline = std::max(2, int(std::lround(ttm.tmHeight * 0.075)));  // ~7.5 % of line height
+        const DisplayCfg& dc_ = g.cfg.disp;
+        const int outline = OutlinePx(ttm.tmHeight);
+        const int lineH = ttm.tmHeight, gap = LineGapPx(ttm.tmHeight), pitch = lineH + gap;
         area.left += outline;  // keep the outline inside the clip
         area.right -= outline;
         area.bottom -= outline;
         if (g.cfg.maxLines > 0)  // roll-up captions: only the last N lines
-            area.top = std::max<LONG>(area.top, area.bottom - g.cfg.maxLines * ttm.tmHeight);
-        RECT calc{0, 0, area.right - area.left, 0};
-        DrawTextW(dc, full.c_str(), int(full.size()), &calc, fmt | DT_CALCRECT);
-        int textH = calc.bottom;
-        RECT draw = area;
-        draw.top = area.bottom - textH;  // may be above area.top: clipped
-        draw.bottom = area.bottom;
+            area.top = std::max<LONG>(area.top, area.bottom - (g.cfg.maxLines * lineH + (g.cfg.maxLines - 1) * gap));
+        const auto lines = WrapLines(dc, full, std::max<int>(1, int(area.right - area.left)));
+        const int nl = int(lines.size());
+        const int top0 = area.bottom - (nl * lineH + (nl - 1) * gap);  // may be above area.top: clipped
         // With a line limit, inset the top by the outline width so the outline of the hidden line
         // above (its descenders) can't bleed in; that strip is the font's internal leading.
         RECT clipRect{area.left - outline, g.cfg.maxLines > 0 ? area.top + outline : area.top - outline,
                       area.right + outline, area.bottom + outline};
         HRGN clip = CreateRectRgnIndirect(&clipRect);
         SelectClipRgn(dc, clip);
-        // Greedy word wrap is prefix-stable, so drawing the whole text (outline + light grey)
-        // and then the committed prefix in white at the same origin yields a two-tone result.
-        DrawOutlined(dc, full, draw, fmt, RGB(175, 175, 182), outline);
-        if (!committed.empty()) DrawOutlined(dc, committed, draw, fmt, RGB(255, 255, 255), 0, false);
+        const size_t cIdx = committed.size();  // [0,cIdx) final (text colour), the rest draft colour
+        auto ext = [&](size_t b, size_t e) {
+            SIZE sz{0, 0};
+            if (e > b) GetTextExtentPoint32W(dc, full.c_str() + b, int(e - b), &sz);
+            return int(sz.cx);
+        };
+        for (int k = 0; k < nl; ++k) {
+            const int y = top0 + k * pitch;
+            if (y + lineH < clipRect.top || y > clipRect.bottom) continue;  // not visible
+            const size_t b = lines[size_t(k)].b, e = lines[size_t(k)].e;
+            if (e <= b) continue;
+            const int lw = ext(b, e);
+            int x = area.left;
+            if (dc_.align == 1) x = area.left + ((area.right - area.left) - lw) / 2;
+            else if (dc_.align == 2) x = area.right - lw;
+            const size_t m = std::clamp(cIdx, b, e);  // split point inside this line
+            const int x2 = x + ext(b, m);
+            if (outline > 0) {
+                SetTextColor(dc, dc_.outline);
+                const int steps = outline <= 2 ? 8 : 16;
+                for (int ring = outline; ring > 0; ring -= std::max(1, outline / 2)) {
+                    for (int i = 0; i < steps; ++i) {
+                        double ang = 2 * 3.14159265358979 * i / steps;
+                        int dx = int(std::lround(std::cos(ang) * ring)), dy = int(std::lround(std::sin(ang) * ring));
+                        if (m > b) TextOutW(dc, x + dx, y + dy, full.c_str() + b, int(m - b));
+                        if (e > m) TextOutW(dc, x2 + dx, y + dy, full.c_str() + m, int(e - m));
+                    }
+                }
+            }
+            if (m > b) {
+                SetTextColor(dc, dc_.text);
+                TextOutW(dc, x, y, full.c_str() + b, int(m - b));
+            }
+            if (e > m) {
+                SetTextColor(dc, dc_.draft);
+                TextOutW(dc, x2, y, full.c_str() + m, int(e - m));
+            }
+        }
         SelectClipRgn(dc, nullptr);
         DeleteObject(clip);
     }
@@ -919,6 +1055,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_FIRSTRUN:
             LoadModelDialog();
             return 0;
+        case WM_APP_TESTDLG:
+            OnCommand(wp == 1 ? ID_DISPLAY_DLG : ID_PREFILL_DLG);
+            return 0;
         case WM_DESTROY:
             if (!g.testOut.empty()) WriteUtf8File(g.testOut, g.tr->FullTranscript());
             Shell_NotifyIconW(NIM_DELETE, &g.nid);
@@ -952,6 +1091,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     double testExit = 0;
     std::wstring cliModel;
     bool noPrompt = false;
+    int testDlg = 0;
     for (int i = 1; argv && i < argc; ++i) {
         std::wstring a = argv[i];
         bool more = i + 1 < argc;
@@ -960,6 +1100,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--test-exit-after" && more) testExit = _wtof(argv[++i]);
         else if (a == L"--test-out" && more) g.testOut = argv[++i];
         else if (a == L"--no-prompt") noPrompt = true;
+        else if (a == L"--test-open-display") testDlg = 1;
+        else if (a == L"--test-open-prefill") testDlg = 2;
     }
     if (argv) LocalFree(argv);
     if (!cliModel.empty()) g.cfg.modelPath = cliModel;
@@ -1010,6 +1152,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else
         PostMessageW(g.hwnd, WM_APP_FIRSTRUN, 0, 0);
     SetTimer(g.hwnd, kTimerDevice, 2000, nullptr);
+    if (testDlg) PostMessageW(g.hwnd, WM_APP_TESTDLG, testDlg == 1 ? 1 : 2, 0);
     if (testExit > 0) SetTimer(g.hwnd, kTimerTestExit, UINT(testExit * 1000), nullptr);
 
     MSG m;
