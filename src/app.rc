@@ -1,0 +1,36 @@
+#include <windows.h>
+
+#define IDI_APPICON 1
+
+IDI_APPICON ICON "app.ico"
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", ""
+            VALUE "FileDescription", "WhisperLive - live whisper.cpp transcript overlay"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "WhisperLive"
+            VALUE "LegalCopyright", "MIT licence"
+            VALUE "OriginalFilename", "WhisperLive.exe"
+            VALUE "ProductName", "WhisperLive"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
