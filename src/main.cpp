@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -74,6 +75,13 @@ enum Bg { BG_DARK = 0, BG_BLACK, BG_GREEN, BG_TRANSPARENT, BG_COUNT };
 const wchar_t* const kBgNames[BG_COUNT] = {L"Dark grey", L"Black (luma key / projector)", L"Chroma green #00B140",
                                            L"Transparent (text only)"};
 const COLORREF kBgColours[BG_COUNT] = {RGB(18, 18, 22), RGB(0, 0, 0), RGB(0, 177, 64), RGB(0, 0, 1)};
+// Transparent-mode colour key. Near-black, so anti-aliased edges of the black outline blend into
+// black rather than into a visible fringe colour. LWA_COLORKEY matches this value EXACTLY.
+constexpr COLORREF kKey = RGB(0, 0, 1);
+// A user colour equal to the key would be keyed out (invisible AND click-through). Nudge it by one
+// unit of blue (visually identical). Applied on registry load (old settings) and at paint time
+// (colour picker / Reset), so no code path can put the key colour on screen.
+inline COLORREF KeySafe(COLORREF c) { return (c & 0xFFFFFF) == kKey ? RGB(0, 0, 2) : (c & 0xFFFFFF); }
 const int kLineLimits[] = {0, 1, 2, 3, 4};  // 0 = fill the window
 
 // ---------------------------------------------------------------- settings
@@ -152,9 +160,9 @@ Settings LoadSettings() {
     s.disp.font = RegStr(k, L"FontName", L"Candara");
     if (s.disp.font.empty()) s.disp.font = L"Candara";
     s.disp.bold = RegDword(k, L"FontBold", 1) != 0;
-    s.disp.text = COLORREF(RegDword(k, L"ColText", RGB(255, 255, 255)) & 0xFFFFFF);
-    s.disp.draft = COLORREF(RegDword(k, L"ColDraft", RGB(175, 175, 182)) & 0xFFFFFF);
-    s.disp.outline = COLORREF(RegDword(k, L"ColOutline", RGB(0, 0, 0)) & 0xFFFFFF);
+    s.disp.text = KeySafe(COLORREF(RegDword(k, L"ColText", RGB(255, 255, 255)) & 0xFFFFFF));
+    s.disp.draft = KeySafe(COLORREF(RegDword(k, L"ColDraft", RGB(175, 175, 182)) & 0xFFFFFF));
+    s.disp.outline = KeySafe(COLORREF(RegDword(k, L"ColOutline", RGB(0, 0, 0)) & 0xFFFFFF));
     s.disp.outlinePct = std::clamp<int>(int(RegDword(k, L"OutlinePct", 8)), 0, 25);
     s.disp.align = std::clamp<int>(int(RegDword(k, L"Align", 0)), 0, 2);
     s.disp.lineGapPct = std::clamp<int>(int(RegDword(k, L"LineGapPct", 0)), 0, 100);
@@ -278,9 +286,29 @@ void RebuildFonts() {
                                L"Segoe UI");
 }
 
-// Background colour-key for transparent mode. Near-black, so anti-aliased edges of the black
-// outline blend into black rather than into a visible fringe colour.
-constexpr COLORREF kKey = RGB(0, 0, 1);
+// Colours actually painted, derived from the user's choices (the stored settings are not modified).
+// Why substitute rather than nudge/warn: a downstream chroma/luma keyer has a tolerance, so a
+// one-unit nudge of text that matches the key background would still be eaten, and a dialog
+// warning would have to know the background (and extra UI is unwelcome mid-show). So:
+//  - any mode: the exact transparency key is nudged away (KeySafe);
+//  - green / black key backgrounds: TEXT/DRAFT within kNear per channel of the background are drawn
+//    white instead, so captions never silently vanish;
+//  - OUTLINE is left alone when near the background: it then merely blends away, text stays visible.
+// KNOWN LIMITATION (not fixed, needs per-pixel alpha / UpdateLayeredWindow, separate backlog item):
+// in transparent mode GDI anti-aliased edges blend with the key colour, so with a non-black
+// outline, or outline width 0 with light text, a dark halo (not exactly the key) is NOT keyed.
+COLORREF PaintColour(COLORREF c, bool isText) {
+    c = KeySafe(c);
+    if (!isText) return c;
+    const int bg = g.cfg.background;
+    if (bg != BG_BLACK && bg != BG_GREEN) return c;
+    constexpr int kNear = 40;
+    const COLORREF b = kBgColours[bg];
+    if (std::abs(int(GetRValue(c)) - int(GetRValue(b))) <= kNear && std::abs(int(GetGValue(c)) - int(GetGValue(b))) <= kNear &&
+        std::abs(int(GetBValue(c)) - int(GetBValue(b))) <= kNear)
+        return RGB(255, 255, 255);
+    return c;
+}
 
 // Keyed pixels are click-through, so in transparent mode the background is revealed while
 // the pointer is over the window (entered via the text), letting the user move/resize it.
@@ -866,7 +894,7 @@ void Paint(HWND hwnd) {
             const size_t m = std::clamp(cIdx, b, e);  // split point inside this line
             const int x2 = x + ext(b, m);
             if (outline > 0) {
-                SetTextColor(dc, dc_.outline);
+                SetTextColor(dc, PaintColour(dc_.outline, false));
                 const int steps = outline <= 2 ? 8 : 16;
                 for (int ring = outline; ring > 0; ring -= std::max(1, outline / 2)) {
                     for (int i = 0; i < steps; ++i) {
@@ -878,11 +906,11 @@ void Paint(HWND hwnd) {
                 }
             }
             if (m > b) {
-                SetTextColor(dc, dc_.text);
+                SetTextColor(dc, PaintColour(dc_.text, true));
                 TextOutW(dc, x, y, full.c_str() + b, int(m - b));
             }
             if (e > m) {
-                SetTextColor(dc, dc_.draft);
+                SetTextColor(dc, PaintColour(dc_.draft, true));
                 TextOutW(dc, x2, y, full.c_str() + m, int(e - m));
             }
         }
