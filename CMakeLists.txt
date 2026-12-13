@@ -115,6 +115,7 @@ endif()
 
 if(WL_VULKAN)
   set_target_properties(WhisperLive PROPERTIES OUTPUT_NAME WhisperLive-vulkan)
+  target_compile_definitions(WhisperLive PRIVATE WL_VULKAN_BUILD)
 elseif(NOT WL_AVX2)
   set_target_properties(WhisperLive PROPERTIES OUTPUT_NAME WhisperLive-compat)
 endif()

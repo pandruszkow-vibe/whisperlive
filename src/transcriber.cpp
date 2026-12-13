@@ -349,15 +349,23 @@ void Transcriber::Worker() {
                 if (ctx) whisper_free(ctx);
                 ctx = nctx;
             }
+            // whisper.cpp runs on the first GPU *or integrated GPU* device (whisper.cpp:1290). The label
+            // used to check only discrete GPUs, so an iGPU such as Vega 8 was used but reported as "CPU".
+            // ggml-vulkan registers no CPU-type devices (lavapipe/llvmpipe) unless GGML_VK_VISIBLE_DEVICES
+            // names them, so "CPU" here on the Vulkan build means no usable Vulkan GPU was found.
             for (size_t di = 0; nctx && di < ggml_backend_dev_count(); ++di) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(di);
-                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                const auto type = ggml_backend_dev_type(dev);
+                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                     const char* d = ggml_backend_dev_description(dev);
                     if (!d || !*d) d = ggml_backend_dev_name(dev);
-                    backend = L" · GPU: " + Widen(d ? d : "");
+                    backend = (type == GGML_BACKEND_DEVICE_TYPE_IGPU ? L" · iGPU: " : L" · GPU: ") + Widen(d ? d : "");
                     break;
                 }
             }
+#ifdef WL_VULKAN_BUILD
+            if (nctx && backend == L" · CPU") backend = L" · CPU (no usable Vulkan GPU found)";
+#endif
             if (nctx) {
                 backendLabel = backend;
                 loadError.clear();
