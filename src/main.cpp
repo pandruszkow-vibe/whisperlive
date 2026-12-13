@@ -238,6 +238,7 @@ struct App {
     float levelShown = 0;
     bool revealed = false;    // transparent mode: background shown while the mouse is over the window
     bool inSizeMove = false;
+    int modalDepth = 0;       // >0 while a settings or file dialog runs its own message loop
 
     // test hooks
     std::wstring testOut;
@@ -246,6 +247,23 @@ struct App {
 App g;
 
 int Scale(int v) { return MulDiv(v, int(g.dpi), 96); }
+
+// Modal dialogs run nested message loops, and only the caption window is disabled: tray clicks and
+// posted commands still arrive. While one is open, nothing else may start (no nested dialogs, no model
+// load, no Exit from under the dialog); the tray instead brings the open dialog to the front.
+struct ModalScope {
+    ModalScope() { ++g.modalDepth; }
+    ~ModalScope() { --g.modalDepth; }
+    ModalScope(const ModalScope&) = delete;
+    ModalScope& operator=(const ModalScope&) = delete;
+};
+
+bool ModalBusy() {
+    if (!g.modalDepth) return false;
+    HWND p = GetLastActivePopup(g.hwnd);
+    if (p && p != g.hwnd) SetForegroundWindow(p);
+    return true;
+}
 
 void RebuildFonts() {
     if (g.fontText) DeleteObject(g.fontText);
@@ -381,6 +399,8 @@ void PushOptions() {
 }
 
 void LoadModelDialog() {
+    if (ModalBusy()) return;
+    ModalScope modal;
     wchar_t file[MAX_PATH * 4] = L"";
     if (!g.cfg.modelPath.empty()) wcsncpy(file, g.cfg.modelPath.c_str(), MAX_PATH * 4 - 1);
     OPENFILENAMEW ofn{};
@@ -421,6 +441,8 @@ bool WriteUtf8File(const std::wstring& path, const std::wstring& text) {
 }
 
 void SaveTranscriptDialog() {
+    if (ModalBusy()) return;
+    ModalScope modal;
     wchar_t file[MAX_PATH * 4] = L"transcript.txt";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -470,6 +492,7 @@ void SnapToBottom() {
 }
 
 void ShowMenu(POINT pt) {
+    if (ModalBusy()) return;
     Transcriber::View v = g.tr->Snapshot(0);
     HMENU m = CreatePopupMenu();
 
@@ -574,6 +597,7 @@ void ShowMenu(POINT pt) {
 }
 
 void OnCommand(UINT id) {
+    if (ModalBusy()) return;
     if (id == ID_DEV_DEFAULT || (id >= ID_DEV_BASE && id < ID_DEV_BASE + 99)) {
         std::wstring nid;
         if (id != ID_DEV_DEFAULT) {
@@ -641,6 +665,7 @@ void OnCommand(UINT id) {
             break;
         case ID_SNAP_BOTTOM: SnapToBottom(); break;
         case ID_DISPLAY_DLG: {
+            ModalScope modal;
             DisplayCfg c = g.cfg.disp;
             auto apply = [](const DisplayCfg& d) {
                 g.cfg.disp = d;
@@ -652,6 +677,7 @@ void OnCommand(UINT id) {
             break;
         }
         case ID_PREFILL_DLG: {
+            ModalScope modal;
             std::wstring en = g.cfg.prefillEn, pl = g.cfg.prefillPl;
             if (EditPrefillDialog(g.hwnd, g.dpi, en, pl)) {
                 g.cfg.prefillEn = en;
@@ -1032,6 +1058,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UINT kind = (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP) ? 1
                         : (ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONUP) ? 2 : 0;
             if (!kind) return 0;
+            if (ModalBusy()) return 0;  // a dialog is open: bring it forward instead of a nested menu
             DWORD now = GetTickCount();
             if (kind == lastKind && now - lastAction < 400) return 0;
             lastKind = kind;

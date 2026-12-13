@@ -200,18 +200,23 @@ bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*bui
     EnableWindow(owner, FALSE);
     SetForegroundWindow(d.hwnd);
     MSG m;
-    while (!d.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (m.message == WM_QUIT) {
+    // GetMessageW returns 0 when it pulls WM_QUIT: re-post it so the caller's loop also ends (otherwise an
+    // Exit while this dialog is up leaves a windowless process holding the microphone). The owner being
+    // destroyed also destroys this owned dialog, so stop as soon as our window is gone.
+    while (!d.done && IsWindow(d.hwnd)) {
+        BOOL r = GetMessageW(&m, nullptr, 0, 0);
+        if (r == 0) {
             PostQuitMessage(int(m.wParam));
             break;
         }
+        if (r < 0) break;
         if (!IsDialogMessageW(d.hwnd, &m)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
-    EnableWindow(owner, TRUE);
-    DestroyWindow(d.hwnd);
+    if (IsWindow(owner)) EnableWindow(owner, TRUE);
+    if (IsWindow(d.hwnd)) DestroyWindow(d.hwnd);
     DeleteObject(d.font);
     return d.ok;
 }
