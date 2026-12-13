@@ -61,6 +61,7 @@ private:
     std::wstring modelRequest_;
     bool hasModelRequest_ = false;
     bool resetRequest_ = false;
+    unsigned clearGen_ = 0;  // bumped by ClearTranscript; the worker discards a result computed before it
     Options opts_;
     std::string committed_;  // UTF-8
     std::string tentative_;  // UTF-8

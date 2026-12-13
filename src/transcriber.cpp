@@ -60,13 +60,30 @@ std::string TailForPrompt(const std::string& s, size_t maxBytes) {
 
 
 // Picks "pl" or "en" for the buffer from whisper's language logits (empty on failure).
+//
+// Why a bias: ggml-tiny spreads its probability over many languages on a short buffer, and on
+// espeak-style Polish it puts "en" ahead of "pl" by only ~0.5-2.7x on most 1-5 s passes (measured
+// with ggml-tiny.bin: p_pl 0.029 / p_en 0.051 at 2.2 s, 0.022 / 0.030 at 3.0 s), which used to lock
+// the utterance to English and produce an English hallucination. On genuine English the same
+// model gives p_en/p_pl of at least ~40x (6 clips). kEnOverPl sits between the two, so "en"
+// must win by that factor, otherwise "pl". A pass at the very start can still say en by >70x
+// on Polish (seen on the first 1.5 s of pl_test); the two-vote lock absorbs that single pass.
+// A genuinely confident English pass (>= 40x) is unaffected; a German or other third-language
+// clip still ends up as one of the two (usually en, as before).
+//
+// Known limits (REVIEW #6): whisper_pcm_to_mel + whisper_lang_auto_detect run on the default
+// state with no params struct, so they use the audio_ctx left by the previous whisper_full
+// (Fast mode) and cannot be aborted; the caller therefore skips detection while an abort is
+// pending and the language is locked after two agreeing passes, so the cost is bounded.
+constexpr float kEnOverPl = 10.0f;
+
 std::string DetectPlEn(whisper_context* ctx, const float* pcm, int n, int threads) {
     if (whisper_pcm_to_mel(ctx, pcm, n, threads) != 0) return {};
     std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
     if (whisper_lang_auto_detect(ctx, 0, threads, probs.data()) < 0) return {};
     const int en = whisper_lang_id("en"), pl = whisper_lang_id("pl");
     if (en < 0 || pl < 0) return {};
-    return probs[pl] > probs[en] ? "pl" : "en";
+    return probs[en] > kEnOverPl * probs[pl] ? "en" : "pl";
 }
 
 // Model file read through _wfopen so non-ASCII paths work.
@@ -144,7 +161,15 @@ void Transcriber::ClearTranscript() {
         std::lock_guard<std::mutex> lk(m_);
         committed_.clear();
         tentative_.clear();
+        // Also drop the utterance in progress: the worker empties `pending` (resetRequest_), a
+        // whisper_full already running is aborted and its result discarded (clearGen_), and audio
+        // queued but not yet taken is dropped, otherwise the cleared draft would reappear.
+        incoming_.clear();
+        resetRequest_ = true;
+        ++clearGen_;
+        abort_ = true;
     }
+    cv_.notify_all();
     Notify();
 }
 
@@ -482,7 +507,7 @@ void Transcriber::Worker() {
         bool langVoted = false;  // a failed detection must not count towards the two-vote lock
         if (autoLang) {
             if (!stickyLang.empty()) runLang = stickyLang;
-            else {
+            else if (!abort_) {  // DetectPlEn cannot be aborted: don't start it when an abort is pending
                 runLang = DetectPlEn(ctx, pending.data(), int(n), wp.n_threads);
                 langVoted = !runLang.empty();
                 if (!langVoted) runLang = candidateLang.empty() ? "en" : candidateLang;
@@ -505,6 +530,11 @@ void Transcriber::Worker() {
         if (!prefill.empty()) prompt += (prompt.empty() || prompt.back() == ' ' ? "" : " ") + prefill;
         if (!prompt.empty()) wp.initial_prompt = prompt.c_str();
 
+        unsigned runGen;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            runGen = clearGen_;
+        }
         auto t0 = std::chrono::steady_clock::now();
         // On the final (silence) run, feed only ~0.2 s of the trailing silence: long silent
         // tails are what makes whisper invent "Thank you." and similar.
@@ -512,6 +542,11 @@ void Transcriber::Worker() {
         if (silenceEnd && trailingQuiet > 2) nRun = std::max(n - (trailingQuiet - 2) * kFrame, size_t(kRate) + kRate / 5);
         int rc = whisper_full(ctx, wp, pending.data(), int(nRun));
         lastStepSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        {
+            // ClearTranscript ran meanwhile: this result belongs to the cleared utterance
+            std::lock_guard<std::mutex> lk(m_);
+            if (runGen != clearGen_) continue;
+        }
         if (abort_) continue;
         if (rc != 0) {
             // A persistent error (allocation failure, GPU device loss) used to retry every 50 ms forever
