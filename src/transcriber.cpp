@@ -16,7 +16,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 #include "ggml-backend.h"
 #include "textfilter.h"
@@ -100,8 +102,47 @@ struct FileLoader {
 
 std::mutex g_logMutex;
 std::string g_lastError;
+
+// Diagnostic log: %TEMP%\WhisperLive.log, rewritten at each start and capped at 4 MB. It holds the
+// whisper/ggml log at every level (including ggml-vulkan's device enumeration, which a -mwindows
+// EXE would otherwise lose on stderr) and one line per decode pass, so a slow or CPU-only run on a
+// real machine can be diagnosed from the file alone.
+FILE* g_logFile = nullptr;
+size_t g_logBytes = 0;
+void LogWrite(const char* text) {
+    if (!text) return;
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (!g_logFile || g_logBytes > (4u << 20)) return;
+    g_logBytes += fputs(text, g_logFile) >= 0 ? strlen(text) : 0;
+    fflush(g_logFile);
+}
+void LogF(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    LogWrite(buf);
+}
+void OpenLog() {
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (!n || n >= MAX_PATH) return;
+    std::wstring path = std::wstring(dir) + L"WhisperLive.log";
+    // ggml-vulkan prints its device list ("ggml_vulkan: 0 = <GPU> | uma | fp16 | ...") on stderr,
+    // which a -mwindows process has nowhere to send: keep it in a sibling file.
+    _wfreopen((std::wstring(dir) + L"WhisperLive-stderr.log").c_str(), L"w", stderr);
+    g_logFile = _wfopen(path.c_str(), L"w");
+    if (!g_logFile) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    LogF("WhisperLive log %04d-%02d-%02d %02d:%02d:%02d, %u hardware threads\n%s\n", t.wYear, t.wMonth, t.wDay, t.wHour,
+         t.wMinute, t.wSecond, std::thread::hardware_concurrency(), whisper_print_system_info());
+}
+
 void LogCallback(ggml_log_level level, const char* text, void*) {
     OutputDebugStringA(text);
+    LogWrite(text);
     if (level == GGML_LOG_LEVEL_ERROR && text) {
         std::lock_guard<std::mutex> lk(g_logMutex);
         g_lastError = text;
@@ -117,6 +158,7 @@ int DefaultThreads() {
 }  // namespace
 
 Transcriber::Transcriber(std::function<void()> onChange) : onChange_(std::move(onChange)) {
+    OpenLog();
     whisper_log_set(LogCallback, nullptr);
     status_ = L"No model loaded";
     worker_ = std::thread(&Transcriber::Worker, this);
@@ -297,6 +339,7 @@ void Transcriber::Worker() {
                 pending.clear();
                 lastRunSize = 0;
                 lagWarnUntil = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                LogF("LAG GUARD: inference behind real time, %.1f s of audio dropped so far\n", droppedSec);
             }
             if (!incoming_.empty()) {
                 pending.insert(pending.end(), incoming_.begin(), incoming_.end());
@@ -355,6 +398,14 @@ void Transcriber::Worker() {
             // names them, so "CPU" here on the Vulkan build means no usable Vulkan GPU was found.
             for (size_t di = 0; nctx && di < ggml_backend_dev_count(); ++di) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(dev, &fr, &tot);
+                LogF("backend device %zu: %s | %s | type %d (0 cpu, 1 gpu, 2 igpu, 3 accel) | %zu/%zu MB free\n", di,
+                     ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), int(ggml_backend_dev_type(dev)),
+                     fr >> 20, tot >> 20);
+            }
+            for (size_t di = 0; nctx && di < ggml_backend_dev_count(); ++di) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(di);
                 const auto type = ggml_backend_dev_type(dev);
                 if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                     const char* d = ggml_backend_dev_description(dev);
@@ -368,6 +419,11 @@ void Transcriber::Worker() {
 #endif
             if (nctx) {
                 backendLabel = backend;
+                {
+                    char lab[256] = "";
+                    WideCharToMultiByte(CP_UTF8, 0, backend.c_str(), -1, lab, sizeof lab, nullptr, nullptr);
+                    LogF("model loaded, status label:%s\n", lab);
+                }
                 loadError.clear();
             } else {
                 loadError = L"!! Model load failed: " + err + (ctx ? L" (still using " + oldName + L")" : L"");
@@ -550,6 +606,9 @@ void Transcriber::Worker() {
         if (silenceEnd && trailingQuiet > 2) nRun = std::max(n - (trailingQuiet - 2) * kFrame, size_t(kRate) + kRate / 5);
         int rc = whisper_full(ctx, wp, pending.data(), int(nRun));
         lastStepSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LogF("pass: buffer %.2f s, fed %.2f s, lang %s, audio_ctx %d, threads %d, rc %d, took %.3f s%s\n",
+             double(n) / kRate, double(nRun) / kRate, runLang.c_str(), wp.audio_ctx, wp.n_threads, rc, lastStepSec,
+             silenceEnd ? ", final" : "");
         {
             // ClearTranscript ran meanwhile: this result belongs to the cleared utterance
             std::lock_guard<std::mutex> lk(m_);
