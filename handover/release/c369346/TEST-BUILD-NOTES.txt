@@ -1,0 +1,35 @@
+WhisperLive — test build 2026-11-29 (commit c369346, whisper.cpp v1.9.6)
+
+WHAT THIS IS
+  Always-on-top live subtitle window: one microphone/input channel -> whisper.cpp -> text.
+  Optional translation to English. Single EXE, no installer, no DLLs to ship.
+
+PICK ONE EXE
+  WhisperLive.exe          CPU, needs AVX2 (Intel Haswell 2013+ / AMD Zen / Excavator). Start here.
+  WhisperLive-compat.exe   CPU, no AVX (very old CPUs). Slower.
+  WhisperLive-vulkan.exe   GPU via Vulkan (NVIDIA/AMD/Intel driver). Falls back to CPU if no
+                           Vulkan driver. Status line shows "GPU: <name>" or "CPU" after loading.
+
+FIRST RUN
+  1. Download a ggml model: https://huggingface.co/ggerganov/whisper.cpp/tree/main
+     CPU: ggml-base.bin or ggml-small.bin (or *.en for English-only).
+     GPU + translation: ggml-medium.bin or ggml-large-v3.bin (turbo translates poorly).
+  2. Run the EXE. Unsigned -> SmartScreen: "More info" -> "Run anyway".
+  3. The Open dialog appears: pick the .bin model.
+  4. Right-click the window or tray icon: Microphone, Input channel, Language, Translate.
+  5. Display: Background (black / chroma green / transparent), Lines shown, Clean output,
+     Final text only, Snap to bottom of this monitor.
+
+SET THE LANGUAGE
+  Pick it in the Language menu instead of Auto-detect: small models misdetect short
+  stretches (Polish heard as German) and can output junk until the language is fixed.
+
+WATCH THE STATUS LINE (hidden in Clean output)
+  "step X s" must stay well below the speech pace; "!! TOO SLOW" means pick a smaller model,
+  Fast mode, or the GPU build.
+
+NOT YET VERIFIED ON REAL WINDOWS (tested only under Wine on Linux)
+  Candara rendering, Explorer tray clicks, real USB/Dante interfaces and channel picking,
+  GPU detection, DPI on mixed monitors, SmartScreen. Please report what you see.
+
+Settings live in HKCU\Software\WhisperLive (delete the key to reset).

@@ -1,0 +1,14 @@
+WhisperLive test build 0a06af2 (2026-11-29), whisper.cpp v1.9.6. Sent to the user in chat on 2026-12-13.
+NOT on the public artifact page (that still serves c369346).
+
+Changes vs c369346:
+  - Prefill (initial prompt) per language: tray menu -> "Prefill (initial prompt)...". Registry PrefillEn/PrefillPl.
+  - Display -> "Font, colours, outline, alignment...": font, size, bold, text/draft/outline colour, outline %, L/C/R, line gap.
+  - Languages: Auto (Polish/English), English, Polish only. Auto picks between PL and EN only.
+  - Fix: language two-vote lock was reset every pass (missing braces).
+Known issues before using live (see docs/KNOWN-ISSUES-AND-RISKS.md):
+  - Exit from the tray while a settings dialog is open can leave a headless zombie process holding the mic.
+  - Tray/menu still usable while a dialog is open (nesting).
+  - Prefill may be truncated when "Use previous text as context" is on.
+  - Short Polish phrases in Auto can be misclassified as English on tiny models: set the language explicitly.
+Zips: WhisperLive (AVX2), WhisperLive-compat (SSE4.2), WhisperLive-vulkan (GPU, CPU fallback). Unsigned: SmartScreen -> More info -> Run anyway.

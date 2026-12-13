@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhisperLive test build</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a release sheet handed to an AV operator before a show: terse, practical, honest.
+   IDEA: the program monitor on the desk; the build is judged by the caption strip it puts out.
+   PICTURE: a 16:9 stage monitor with outlined white roll-up captions, real screenshots below.
+   COLOUR and TYPE: near-black stage, white caption ink, chroma green #00B140 as the one accent; Atkinson Hyperlegible.
+   LAYOUT: monitor first, downloads directly under it, then setup, models, what to test. */
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f6,#0d0f12);--panel:light-dark(#ffffff,#16191e);--ink:light-dark(#121418,#eef0f2);--soft:light-dark(#5a616b,#9aa3ad);--line:light-dark(#dde1e5,#262b33);--green:#00b140;--green-ink:light-dark(#007a2c,#3ddc78)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Atkinson Hyperlegible",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,48px);line-height:1.05;margin:0 0 10px;text-wrap:balance}
+h2{font-size:26px;line-height:1.15;margin:0 0 14px}
+p{margin:0 0 12px;max-width:70ch}
+.lede{color:var(--soft);font-size:17px}
+.meta{font-size:13px;color:var(--soft)}
+a{color:var(--green-ink)}
+/* program monitor */
+.monitor{margin-top:22px;border-radius:12px;padding:10px;background:#050607;box-shadow:0 18px 40px -18px rgba(0,0,0,.55)}
+.screen{position:relative;aspect-ratio:16/7;border-radius:6px;overflow:hidden;background:radial-gradient(120% 90% at 30% 30%,#3b4656 0%,#1b2029 45%,#0b0d10 100%)}
+.stage{position:absolute;left:8%;right:8%;bottom:30%;height:38%;border-radius:50% 50% 8px 8px/30% 30% 8px 8px;background:linear-gradient(#2a313c,#14181e);opacity:.8}
+.lectern{position:absolute;left:46%;width:8%;bottom:30%;height:30%;background:linear-gradient(#5b4a3a,#2c241c);border-radius:4px 4px 0 0}
+.speaker{position:absolute;left:47.2%;width:5.6%;bottom:58%;height:18%;border-radius:50% 50% 30% 30%;background:linear-gradient(#c9a58a,#8a6a55)}
+.caps{position:absolute;left:4%;right:4%;bottom:6%;height:calc(2 * 1.2em);overflow:hidden;font:700 clamp(15px,2.6vw,30px)/1.2 Candara,"Atkinson Hyperlegible",sans-serif;color:#fff;paint-order:stroke fill;-webkit-text-stroke:.16em #000}
+.roll{animation:roll 12s steps(1) infinite}
+.roll div{height:1.2em;white-space:nowrap;overflow:hidden;text-overflow:clip}
+.roll div.draft{color:#c4c4ca}
+@keyframes roll{0%{transform:translateY(0)}33%{transform:translateY(-1.2em)}66%{transform:translateY(-2.4em)}100%{transform:translateY(0)}}
+@media (prefers-reduced-motion:reduce){.roll{animation:none}}
+.tag{position:absolute;top:10px;left:12px;font:700 12px/1 system-ui;color:#fff;background:var(--green);padding:5px 8px;border-radius:3px}
+/* downloads */
+.dl{display:grid;gap:12px;margin-top:6px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 18px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.row h3{margin:0;font-size:19px}
+.row .what{color:var(--soft);margin:2px 0 6px}
+.hash{font:13px/1.4 ui-monospace,Consolas,monospace;color:var(--soft);overflow-wrap:anywhere}
+.btn{font:700 16px/1 inherit;font-family:inherit;min-height:44px;padding:0 18px;border-radius:8px;border:0;background:var(--green);color:#fff;cursor:pointer;white-space:nowrap}
+.btn:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.btn[disabled]{opacity:.55;cursor:default}
+.state{grid-column:1/-1;font-size:14px;color:var(--soft);min-height:0}
+.state:empty{display:none}
+.direct{grid-column:1/-1;font-size:13px;color:var(--soft);overflow-wrap:anywhere}
+.direct a{font-weight:700}
+.copy{font:inherit;font-size:13px;min-height:32px;padding:0 10px;margin-left:6px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}
+.rec{display:inline-block;font-size:12px;font-weight:700;color:var(--green-ink);border:1px solid currentColor;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:2px}
+@media(max-width:600px){.row{grid-template-columns:1fr}.btn{width:100%}}
+/* steps, tables, gallery */
+ol.steps{margin:0;padding-left:1.3em;display:grid;gap:8px;max-width:80ch}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:28px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;color:var(--soft);font-weight:700}
+td.n{text-align:right;white-space:nowrap}
+.gal{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:14px}
+figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px}
+figure img{width:100%;height:auto;display:block;border-radius:4px}
+figcaption{font-size:14px;color:var(--soft);margin-top:8px}
+ul.tight{margin:0;padding-left:1.2em;display:grid;gap:6px}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--soft)}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head>
+<body>
+<section class="band"><div class="wrap">
+  <h1>WhisperLive test build: live subtitles from one mic, one EXE</h1>
+  <p class="lede">An always-on-top caption window for the AV desk. It feeds one input (or one channel of a multichannel interface) through whisper.cpp, optionally translates to English, and outputs on black, chroma green or a transparent background.</p>
+  <p class="meta">Build 2026-11-29 · commit c369346 · whisper.cpp v1.9.6 · Windows 10/11 x64 · <strong>Tested only under Wine on Linux; this is the first run on real Windows.</strong></p>
+  <div class="monitor" role="img" aria-label="Program monitor showing a speaker with two lines of outlined white roll-up captions">
+    <div class="screen">
+      <span class="tag">PGM</span>
+      <div class="stage"></div><div class="lectern"></div><div class="speaker"></div>
+      <div class="caps"><div class="roll">
+        <div>Good evening, and thank you all for coming tonight.</div>
+        <div>We'll start with a short look back at this year's work</div>
+        <div class="draft">and then open the floor for your questions.</div>
+        <div>Good evening, and thank you all for coming tonight.</div>
+      </div></div>
+    </div>
+  </div>
+  <p class="meta" style="margin-top:8px">Illustration of the look: white Candara Bold with a black outline in a two-line roll-up, with grey still-revising text (which you can hide). Real screenshots are further down.</p>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+  <h2>Download</h2>
+  <div class="dl" id="dl"></div>
+  <p class="meta" style="margin-top:10px">Each zip holds the EXE, the full README (AV desk quick setup), notes, SHA-256 sums and the MIT licence. No installer. Settings live in <code>HKCU\Software\WhisperLive</code>. The EXEs are unsigned, so SmartScreen will ask: More info → Run anyway.</p>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap cols">
+  <div>
+    <h2>First run at the desk</h2>
+    <ol class="steps">
+      <li>Download a model from <a href="https://huggingface.co/ggerganov/whisper.cpp/tree/main">huggingface.co/ggerganov/whisper.cpp</a> (see the table).</li>
+      <li>Run the EXE. The Open dialog appears: pick the <code>.bin</code> model.</li>
+      <li>Right-click the window or the tray mic icon. Choose <b>Microphone</b>, and if it's a multichannel interface, <b>Input channel</b>.</li>
+      <li>Set <b>Language</b> explicitly. Small models misdetect short stretches under Auto (in testing, tiny heard Polish as German and Korean) and can output junk. Tick <b>Translate to English</b> if wanted.</li>
+      <li><b>Display → Background</b>: Black for a luma key or projector, Chroma green for vMix/OBS, Transparent to float over a screen.</li>
+      <li><b>Display → Lines shown</b> 2, <b>Clean output</b> on, optionally <b>Final text only</b>, then <b>Snap to bottom of this monitor</b>.</li>
+      <li>Before the show, turn Clean output off once and watch the status line: <i>step</i> time must stay well under real time. <b>!! TOO SLOW</b> means pick a smaller model, Fast mode, or the GPU build.</li>
+    </ol>
+  </div>
+  <div>
+    <h2>Which model</h2>
+    <div class="scroll"><table class="stack">
+      <thead><tr><th>Model file</th><th>Size</th><th>Live on CPU?</th><th>Use for</th></tr></thead>
+      <tbody>
+        <tr><td>ggml-base(.en).bin</td><td class="n">142 MB</td><td>Yes, most PCs</td><td>Safe default, rough</td></tr>
+        <tr><td>ggml-small(.en).bin</td><td class="n">466 MB</td><td>Decent 6–8 core CPU</td><td>Good English subtitles</td></tr>
+        <tr><td>ggml-medium.bin</td><td class="n">1.5 GB</td><td>No, use the GPU build</td><td>Translation to English</td></tr>
+        <tr><td>ggml-large-v3.bin</td><td class="n">2.9 GB</td><td>No, use the GPU build</td><td>Best translation</td></tr>
+        <tr><td>ggml-large-v3-turbo.bin</td><td class="n">1.5 GB</td><td>No, use the GPU build</td><td>Fast transcription; reported weak at translating</td></tr>
+      </tbody>
+    </table></div>
+    <p class="meta" style="margin-top:8px">Approximate guidance. <code>.en</code> models are English-only and can't translate. The q5_0 and q8_0 files are smaller and faster with a small accuracy cost.</p>
+  </div>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+  <h2>Screenshots (under Wine, so the font is Wine's stand-in for Candara)</h2>
+  <div class="gal">
+    <figure><img src="shots/16-green-fixed.png" alt="Chroma green clean feed with two lines of outlined white captions" loading="lazy"><figcaption>Clean feed: chroma green, two-line roll-up, no status line.</figcaption></figure>
+    <figure><img src="shots/10-outline-transparent-subtitle-mode.png" alt="Transparent mode captions over a checkerboard desktop" loading="lazy"><figcaption>Transparent mode: only the outlined text shows; hover to move or resize.</figcaption></figure>
+    <figure><img src="shots/14-display-menu.png" alt="Context menu with Display submenu and background options" loading="lazy"><figcaption>Display menu: background, lines, opacity, clean output, snap.</figcaption></figure>
+    <figure><img src="shots/04-live-sequence.png" alt="Four frames showing grey draft text becoming white final text" loading="lazy"><figcaption>Operator view: grey draft turns white when the speaker pauses.</figcaption></figure>
+  </div>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap cols">
+  <div>
+    <h2>Please check on real Windows</h2>
+    <ul class="tight">
+      <li>Candara renders, with a clean outline (Wine couldn't show the real font).</li>
+      <li>Tray icon: left-click shows the window, right-click opens the menu, tooltip shows the model.</li>
+      <li>Your real interface: device names, <b>Input channel</b> picking, unplug and replug (it should recover within about 5 s).</li>
+      <li>GPU build: after loading, the status line says <i>GPU: &lt;your card&gt;</i>, and step time drops.</li>
+      <li>Window on a projector at a different DPI scale; unplugging the projector brings it back on screen.</li>
+      <li>vMix/OBS window capture with a chroma or luma key: edge quality of the outline.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Known limits</h2>
+    <ul class="tight">
+      <li>Translation is to English only (a Whisper limitation).</li>
+      <li>Latency: about 1–2 s for draft text, final text at pauses or after at most about 8 s.</li>
+      <li>Hallucinations on music or applause are reduced, not eliminated.</li>
+      <li>One input at a time; no system-audio (loopback) capture yet.</li>
+      <li>The window shows only the tail of the transcript; Copy or Save gets the full text.</li>
+    </ul>
+  </div>
+</div></section>
+
+<script>
+{
+  const files = [
+    {u:'/_blob/9535ecd2e97bd31c1b2087e59dd2f7a0', f:'WhisperLive-avx2-win64-testbuild-c369346.zip', t:'Standard (CPU, AVX2)', rec:true, w:'Start here. Any Intel since 2013 (Haswell) or AMD Ryzen.', mb:'1.4 MB zip · 3.5 MB EXE', h:'93b2452ab4410456d3d55ddda555e81aae6f894dd71122313ec02cf675dc7295'},
+    {u:'/_blob/3b458bbe18fc1a9f078a278f50e33c04', f:'WhisperLive-gpu-vulkan-win64-testbuild-c369346.zip', t:'GPU (Vulkan)', w:'NVIDIA, AMD or Intel graphics with a current driver. For medium/large models and translation. Falls back to CPU if Vulkan is missing.', mb:'11.5 MB zip · 36 MB EXE', h:'a9f6d3ade76f07644064b075d2a0a74de4e870e62f33c8d326e25d33a4e5ed19'},
+    {u:'/_blob/4343b062b7cd754ad6e14ca60835bca8', f:'WhisperLive-compat-win64-testbuild-c369346.zip', t:'Compatibility (CPU, no AVX)', w:'Only if the standard EXE crashes on start: very old CPUs. Slower.', mb:'1.3 MB zip · 3.2 MB EXE', h:'e59e41e1fe575958fdc8df4f559588d0ba818f7c37c7ceb39e9f0f9a69bbf550'}
+  ];
+  const host = document.getElementById('dl');
+  files.forEach((x, i) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<div><h3></h3><p class="what"></p><div class="hash"></div></div>' +
+      '<button class="btn" type="button" id="dl' + i + '">Download .zip</button><div class="state" aria-live="polite"></div>' +
+      '<div class="direct">Direct link (open in a browser if the button doesn\u2019t work here): <a target="_blank" rel="noopener"></a> <button class="copy" type="button" data-i="' + i + '">Copy link</button></div>';
+    const h3 = row.querySelector('h3');
+    h3.textContent = x.t;
+    if (x.rec) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = 'recommended'; h3.appendChild(r); }
+    row.querySelector('.what').textContent = x.w + ' ' + x.mb + '.';
+    row.querySelector('.hash').textContent = 'EXE SHA-256 ' + x.h;
+    const a = row.querySelector('.direct a');
+    x.abs = x.u ? new URL(x.u, location.href).href : '';
+    a.href = x.abs || '#';
+    a.textContent = x.f;
+    if (!x.abs) row.querySelector('.direct').hidden = true;
+    host.appendChild(row);
+  });
+  let downloads = null;
+  const ready = (window.claude && claude.use) ? claude.use('downloads').then(d => { downloads = d; return d; }).catch(() => null) : Promise.resolve(null);
+  const msg = {declined:'Download cancelled.', rate_limited:'Another download prompt is open; try again in a moment.', host_unavailable:'This app can’t save files. Open this page in a browser on a computer.', rejected_extension:'This view doesn’t allow zip downloads.', extension_not_enabled:'This view doesn’t allow zip downloads.'};
+  host.addEventListener('click', async ev => {
+    const c = ev.target.closest('button.copy');
+    if (c) {
+      const x = files[+c.dataset.i];
+      try { await navigator.clipboard.writeText(x.abs); c.textContent = 'Copied'; }
+      catch (e) { c.textContent = 'Copy failed: long-press the link'; }
+      setTimeout(() => { c.textContent = 'Copy link'; }, 2500);
+      return;
+    }
+    const b = ev.target.closest('button.btn');
+    if (!b) return;
+    const i = +b.id.slice(2), x = files[i], st = b.parentElement.querySelector('.state');
+    if (!x.u) { st.textContent = 'Binaries aren\u2019t uploaded to this page yet.'; return; }
+    b.disabled = true;
+    st.textContent = 'Fetching…';
+    try {
+      let d = downloads || await ready;
+      if (!d && window.claude && claude.use) d = downloads = await claude.use('downloads').catch(() => null);
+      if (!d) { st.textContent = 'This view can’t save files (the Claude mobile app usually can’t). Use the direct link below, or open this page in a desktop browser.'; return; }
+      const r = await fetch(x.u);
+      if (!r.ok) throw {code:'fetch', message:'HTTP ' + r.status};
+      const blob = await r.blob();
+      st.textContent = 'Confirm the save in the prompt…';
+      await d.save({filename: x.f, data: blob});
+      st.textContent = 'Saved ' + x.f + '.';
+    } catch (e) {
+      st.textContent = (e && msg[e.code]) || ('Download failed' + (e && e.message ? ': ' + e.message : '.'));
+    } finally { b.disabled = false; }
+  });
+}
+</script>
+</body>
+</html>

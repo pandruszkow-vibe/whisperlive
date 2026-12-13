@@ -1,0 +1,3 @@
+294682c45a5bc9ff517b53c106f42443705e1d6abf554f604d17a763ee65cc70  WhisperLive-compat.exe
+23fa5b2f47aa0a9484a4700f8ca3a9b4f6805f71cdc683831f7c620eb95398c9  WhisperLive-vulkan.exe
+8200afb7ea9e88c83c373aff3db086f095adc1885d1d92be9251505becf17fbe  WhisperLive.exe
