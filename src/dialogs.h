@@ -23,3 +23,7 @@ bool EditDisplayDialog(HWND owner, UINT dpi, DisplayCfg& cfg, const std::functio
 
 // Modal editor for the two prefill texts (initial prompt per language). Returns true on OK.
 bool EditPrefillDialog(HWND owner, UINT dpi, std::wstring& en, std::wstring& pl);
+
+// The settings dialog window currently open, or nullptr. It is unowned when the caption window was
+// hidden when it opened, so GetLastActivePopup(owner) would not find it.
+HWND ActiveDialogWindow();

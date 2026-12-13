@@ -186,16 +186,25 @@ Settings LoadSettings() {
     return s;
 }
 
+// Command-line overrides (--model, --no-prompt) apply to this run only: while one is active the
+// registry keeps the value that was saved before it. A deliberate change by the user (Load model...,
+// the "previous text as context" toggle) ends the override and is persisted.
+struct CliOverride {
+    bool model = false, prompt = false;
+    std::wstring savedModel;
+    bool savedPrompt = false;
+} gCli;
+
 void SaveSettings(const Settings& s) {
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return;
-    RegPutStr(k, L"ModelPath", s.modelPath);
+    RegPutStr(k, L"ModelPath", gCli.model ? gCli.savedModel : s.modelPath);
     RegPutStr(k, L"DeviceId", s.deviceId);
     RegPutStr(k, L"Language", Widen(s.language));
     RegPutDword(k, L"Translate", s.translate);
     RegPutDword(k, L"Fast", s.fast);
-    RegPutDword(k, L"UsePrompt", s.usePrompt);
+    RegPutDword(k, L"UsePrompt", gCli.prompt ? gCli.savedPrompt : s.usePrompt);
     RegPutDword(k, L"FontPt", DWORD(s.disp.pt));
     RegPutStr(k, L"FontName", s.disp.font);
     RegPutDword(k, L"FontBold", s.disp.bold);
@@ -268,7 +277,8 @@ struct ModalScope {
 
 bool ModalBusy() {
     if (!g.modalDepth) return false;
-    HWND p = GetLastActivePopup(g.hwnd);
+    HWND p = ActiveDialogWindow();  // unowned when the caption window was hidden
+    if (!p) p = GetLastActivePopup(g.hwnd);
     if (p && p != g.hwnd) SetForegroundWindow(p);
     return true;
 }
@@ -332,12 +342,16 @@ void SetRevealed(bool r) {
 
 // Draws text with a black outline by stamping it at offsets around a circle, then the fill.
 // Keeps GDI's anti-aliasing (a path-based StrokeAndFillPath outline would be aliased).
+// Stamps per ring: about one every 1.5 px of circumference so large outlines stay solid, capped so a
+// 25 % outline on a huge font stays affordable.
+int OutlineSteps(int r) { return std::clamp(int(std::ceil(2 * 3.14159265358979 * r / 1.5)), 8, 128); }
+
 void DrawOutlined(HDC dc, const std::wstring& text, RECT r, UINT fmt, COLORREF fill, int radius, bool outline = true) {
     if (text.empty()) return;
     if (outline && radius > 0) {
         SetTextColor(dc, RGB(0, 0, 0));
-        const int steps = radius <= 2 ? 8 : 16;
         for (int ring = radius; ring > 0; ring -= std::max(1, radius / 2)) {
+            const int steps = OutlineSteps(ring);
             for (int i = 0; i < steps; ++i) {
                 double a = 2 * 3.14159265358979 * i / steps;
                 int dx = int(std::lround(std::cos(a) * ring)), dy = int(std::lround(std::sin(a) * ring));
@@ -445,6 +459,7 @@ void LoadModelDialog() {
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     if (!GetOpenFileNameW(&ofn)) return;
     g.cfg.modelPath = file;
+    gCli.model = false;  // an explicit choice replaces any --model override
     SaveSettings(g.cfg);
     g.tr->LoadModel(g.cfg.modelPath);
 }
@@ -680,7 +695,7 @@ void OnCommand(UINT id) {
         case ID_LOAD_MODEL: LoadModelDialog(); break;
         case ID_TRANSLATE: g.cfg.translate = !g.cfg.translate; SaveSettings(g.cfg); PushOptions(); break;
         case ID_FAST: g.cfg.fast = !g.cfg.fast; SaveSettings(g.cfg); PushOptions(); break;
-        case ID_USE_PROMPT: g.cfg.usePrompt = !g.cfg.usePrompt; SaveSettings(g.cfg); PushOptions(); break;
+        case ID_USE_PROMPT: g.cfg.usePrompt = !g.cfg.usePrompt; gCli.prompt = false; SaveSettings(g.cfg); PushOptions(); break;
         case ID_TOGGLE_WINDOW: SetVisible(!IsWindowVisible(g.hwnd)); break;
         case ID_COPY: CopyTranscript(); break;
         case ID_SAVE: SaveTranscriptDialog(); break;
@@ -770,6 +785,23 @@ std::vector<LineSpan> WrapLines(HDC dc, const std::wstring& t, int maxW) {
                 if (sz.cx > maxW && le > ls) {
                     out.push_back({ls, le});
                     ls = q;
+                }
+                // A single word wider than the line is broken by characters (largest prefix that fits, at
+                // least one character, never between the halves of a surrogate pair).
+                for (;;) {
+                    GetTextExtentPoint32W(dc, t.c_str() + ls, int(we - ls), &sz);
+                    if (sz.cx <= maxW || we - ls <= 1) break;
+                    size_t lo = 1, hi = we - ls - 1;  // largest k in [lo,hi] with prefix width <= maxW (else lo)
+                    while (lo < hi) {
+                        size_t mid = (lo + hi + 1) / 2;
+                        SIZE ms{0, 0};
+                        GetTextExtentPoint32W(dc, t.c_str() + ls, int(mid), &ms);
+                        if (ms.cx <= maxW) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    if (lo > 1 && t[ls + lo - 1] >= 0xD800 && t[ls + lo - 1] <= 0xDBFF) --lo;
+                    out.push_back({ls, ls + lo});
+                    ls += lo;
                 }
                 le = we;
                 q = we;
@@ -895,8 +927,8 @@ void Paint(HWND hwnd) {
             const int x2 = x + ext(b, m);
             if (outline > 0) {
                 SetTextColor(dc, PaintColour(dc_.outline, false));
-                const int steps = outline <= 2 ? 8 : 16;
                 for (int ring = outline; ring > 0; ring -= std::max(1, outline / 2)) {
+                    const int steps = OutlineSteps(ring);
                     for (int i = 0; i < steps; ++i) {
                         double ang = 2 * 3.14159265358979 * i / steps;
                         int dx = int(std::lround(std::cos(ang) * ring)), dy = int(std::lround(std::sin(ang) * ring));
@@ -937,7 +969,21 @@ void SaveWindowRect() {
 }
 
 // ---------------------------------------------------------------- window proc
+// True when at least half of `r` lies on one monitor (the one it overlaps most).
+bool MostlyOnMonitor(const RECT& r) {
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{sizeof(mi)};
+    RECT inter;
+    return mon && GetMonitorInfoW(mon, &mi) && IntersectRect(&inter, &r, &mi.rcMonitor) &&
+           (inter.right - inter.left) * (inter.bottom - inter.top) * 2 >= (r.right - r.left) * (r.bottom - r.top);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static const UINT msgShow = RegisterWindowMessageW(L"WhisperLive.ShowExisting");
+    if (msg == msgShow) {  // a second launch asks us to come forward (show only, never hide)
+        if (!ModalBusy() && !IsWindowVisible(hwnd)) SetVisible(true);
+        return 0;
+    }
     if (msg == g.msgTaskbarCreated && g.msgTaskbarCreated) {
         AddTray();
         g.trayShown = nullptr;
@@ -1006,13 +1052,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DISPLAYCHANGE: {
             // Projector unplugged / resolution changed: keep the window on a visible monitor.
-            RECT r, inter;
+            RECT r;
             GetWindowRect(hwnd, &r);
-            HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
-            MONITORINFO mi{sizeof(mi)};
-            bool ok = mon && GetMonitorInfoW(mon, &mi) && IntersectRect(&inter, &r, &mi.rcMonitor) &&
-                      (inter.right - inter.left) * (inter.bottom - inter.top) * 2 >= (r.right - r.left) * (r.bottom - r.top);
-            if (!ok) {
+            if (!MostlyOnMonitor(r)) {
                 RECT d = DefaultRect();
                 SetWindowPos(hwnd, HWND_TOPMOST, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOACTIVATE);
                 SaveWindowRect();
@@ -1163,8 +1205,38 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--test-open-prefill") testDlg = 2;
     }
     if (argv) LocalFree(argv);
-    if (!cliModel.empty()) g.cfg.modelPath = cliModel;
-    if (noPrompt) g.cfg.usePrompt = false;
+
+    // Single-instance guard: a second launch shows the running window and exits. Runs with a test hook
+    // (--wav, --test-*) skip the guard (and never hold the mutex) so tests can run beside a real instance
+    // and in parallel with each other.
+    const bool testRun = !g.overrideDevice.empty() || !g.testOut.empty() || testExit > 0 || testDlg;
+    if (!testRun) {
+        HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\WhisperLive.SingleInstance");
+        if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+            UINT msgShow = RegisterWindowMessageW(L"WhisperLive.ShowExisting");
+            for (int tries = 0; tries < 20; ++tries) {  // the first instance may still be creating its window
+                HWND other = FindWindowW(L"WhisperLiveWnd", nullptr);
+                if (other) {
+                    PostMessageW(other, msgShow, 0, 0);
+                    break;
+                }
+                Sleep(100);
+            }
+            CloseHandle(mtx);
+            return 0;
+        }
+        // The handle stays open (owned) until the process exits.
+    }
+    if (!cliModel.empty()) {
+        gCli.model = true;
+        gCli.savedModel = g.cfg.modelPath;
+        g.cfg.modelPath = cliModel;
+    }
+    if (noPrompt) {
+        gCli.prompt = true;
+        gCli.savedPrompt = g.cfg.usePrompt;
+        g.cfg.usePrompt = false;
+    }
 
     g.iconIdle = MakeMicIcon(GetSystemMetrics(SM_CXSMICON) * 2, RGB(110, 110, 120));
     g.iconLive = MakeMicIcon(GetSystemMetrics(SM_CXSMICON) * 2, RGB(214, 48, 49));
@@ -1182,7 +1254,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     g.dpi = 96;
     RECT r = DefaultRect();
-    if (g.cfg.hasRect && MonitorFromRect(&g.cfg.rect, MONITOR_DEFAULTTONULL)) r = g.cfg.rect;
+    if (g.cfg.hasRect && MostlyOnMonitor(g.cfg.rect)) r = g.cfg.rect;
 
     g.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, wc.lpszClassName, kAppName, WS_POPUP,
                              r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);

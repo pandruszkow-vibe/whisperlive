@@ -13,6 +13,8 @@ enum : int {
     WLD_APPLY, WLD_RESET, WLD_EN, WLD_PL,
 };
 
+HWND gActiveDlg = nullptr;
+
 struct Dlg {
     HWND hwnd = nullptr;
     UINT dpi = 96;
@@ -158,7 +160,8 @@ LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (d) d->done = true;
             return 0;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    // DefDlgProc (class has DLGWINDOWEXTRA): default-button handling and focus restore for IsDialogMessage.
+    return DefDlgProcW(hwnd, msg, wp, lp);
 }
 
 void RegisterOnce() {
@@ -166,6 +169,7 @@ void RegisterOnce() {
     if (done) return;
     WNDCLASSW wc{};
     wc.lpfnWndProc = DlgProc;
+    wc.cbWndExtra = DLGWINDOWEXTRA;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
@@ -176,6 +180,15 @@ void RegisterOnce() {
 
 bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*build)(Dlg&)) {
     RegisterOnce();
+    // Use the owner's DPI (the caller's value stays as the fallback).
+    if (owner && IsWindow(owner)) {
+        UINT od = GetDpiForWindow(owner);
+        if (od) d.dpi = od;
+    }
+    // A hidden owner (caption window hidden from the menu) would leave the dialog hidden or unreachable
+    // with the owner disabled: open the dialog unowned instead and leave the owner alone.
+    const bool ownerShown = owner && IsWindowVisible(owner);
+    HWND dlgOwner = ownerShown ? owner : nullptr;
     NONCLIENTMETRICSW ncm{sizeof(ncm)};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
     ncm.lfMessageFont.lfHeight = -MulDiv(9, int(d.dpi), 72);
@@ -183,22 +196,26 @@ bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*bui
 
     RECT r{0, 0, S(d, w), S(d, h)};
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST | WS_EX_DLGMODALFRAME);
-    HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    HMONITOR mon = MonitorFromWindow(owner ? owner : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     int cw = r.right - r.left, ch = r.bottom - r.top;
     int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - cw) / 2;
     int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - ch) / 2;
     d.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"WhisperLiveDlg", title,
-                             WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, x, y, cw, ch, owner, nullptr,
+                             WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, x, y, cw, ch, dlgOwner, nullptr,
                              GetModuleHandleW(nullptr), &d);
     if (!d.hwnd) {
         DeleteObject(d.font);
         return false;
     }
     build(d);
-    EnableWindow(owner, FALSE);
+    gActiveDlg = d.hwnd;
+    if (ownerShown) EnableWindow(owner, FALSE);
+    ShowWindow(d.hwnd, SW_SHOW);
     SetForegroundWindow(d.hwnd);
+    SendMessageW(d.hwnd, DM_SETDEFID, IDOK, 0);  // Enter = OK (Esc = Cancel comes from IsDialogMessage)
+    if (HWND first = GetNextDlgTabItem(d.hwnd, nullptr, FALSE)) SetFocus(first);  // first control, not the frame
     MSG m;
     // GetMessageW returns 0 when it pulls WM_QUIT: re-post it so the caller's loop also ends (otherwise an
     // Exit while this dialog is up leaves a windowless process holding the microphone). The owner being
@@ -215,7 +232,8 @@ bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*bui
             DispatchMessageW(&m);
         }
     }
-    if (IsWindow(owner)) EnableWindow(owner, TRUE);
+    if (ownerShown && IsWindow(owner)) EnableWindow(owner, TRUE);
+    gActiveDlg = nullptr;
     if (IsWindow(d.hwnd)) DestroyWindow(d.hwnd);
     DeleteObject(d.font);
     return d.ok;
@@ -280,6 +298,8 @@ void BuildPrefill(Dlg& d) {
 }
 
 }  // namespace
+
+HWND ActiveDialogWindow() { return gActiveDlg && IsWindow(gActiveDlg) ? gActiveDlg : nullptr; }
 
 bool EditDisplayDialog(HWND owner, UINT dpi, DisplayCfg& cfg, const std::function<void(const DisplayCfg&)>& onApply) {
     Dlg d;
