@@ -387,11 +387,15 @@ void PushOptions() {
     o.translate = g.cfg.translate;
     o.fast = g.cfg.fast;
     o.usePrompt = g.cfg.usePrompt;
-    auto flat = [](std::wstring w) {
-        for (auto& c : w)
+    auto flat = [](const std::wstring& w) {  // line breaks and runs of blanks become one space
+        std::wstring o;
+        for (wchar_t c : w) {
             if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
-        size_t a = w.find_first_not_of(L' '), b = w.find_last_not_of(L' ');
-        return a == std::wstring::npos ? std::string() : Narrow(w.substr(a, b - a + 1));
+            if (c == L' ' && (o.empty() || o.back() == L' ')) continue;
+            o += c;
+        }
+        if (!o.empty() && o.back() == L' ') o.pop_back();
+        return Narrow(o);
     };
     o.prefillEn = flat(g.cfg.prefillEn);
     o.prefillPl = flat(g.cfg.prefillPl);

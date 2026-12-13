@@ -234,6 +234,8 @@ void Transcriber::Worker() {
     std::wstring loadError;       // shown for 60 s after a failed model load
     std::chrono::steady_clock::time_point loadErrorUntil{};
     Options lastOpts;
+    int failStreak = 0;           // consecutive non-abort whisper_full failures
+    std::chrono::steady_clock::time_point retryAfter{};  // back-off after a failure
 
     auto commitText = [&](const std::string& text) {
         std::lock_guard<std::mutex> lk(m_);
@@ -452,6 +454,8 @@ void Transcriber::Worker() {
             continue;  // wait for ~0.6 s of new audio
         }
 
+        if (std::chrono::steady_clock::now() < retryAfter) continue;  // backing off after an inference error
+
         // ---- run whisper on the pending buffer
         whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         wp.n_threads = DefaultThreads();
@@ -475,11 +479,13 @@ void Transcriber::Worker() {
         // Languages are restricted to Polish and English. whisper.cpp can't restrict auto-detect,
         // so until the language is locked we score the two ourselves from the language logits.
         std::string runLang = !multi ? "en" : (opts.language == "pl" ? "pl" : "en");
+        bool langVoted = false;  // a failed detection must not count towards the two-vote lock
         if (autoLang) {
             if (!stickyLang.empty()) runLang = stickyLang;
             else {
                 runLang = DetectPlEn(ctx, pending.data(), int(n), wp.n_threads);
-                if (runLang.empty()) runLang = candidateLang.empty() ? "en" : candidateLang;
+                langVoted = !runLang.empty();
+                if (!langVoted) runLang = candidateLang.empty() ? "en" : candidateLang;
             }
         }
         wp.language = runLang.c_str();
@@ -487,13 +493,16 @@ void Transcriber::Worker() {
         wp.abort_callback = &Transcriber::AbortCallback;
         wp.abort_callback_user_data = this;
         if (opts.fast) wp.audio_ctx = std::min(1500, int(n * 50 / kRate) + 128);  // 1 ctx unit = 20 ms
-        // Prompt = user prefill for this language, then (optionally) the tail of the committed text.
-        std::string prompt = runLang == "pl" ? opts.prefillPl : opts.prefillEn;
+        // Prompt = (optionally) the tail of the committed text, then the user prefill for this language.
+        // whisper.cpp keeps only the LAST ~223 prompt tokens, so the prefill goes last: on overflow the
+        // old transcript tail is what gets cut, never the names the operator typed.
+        std::string prompt;
         if (opts.usePrompt) {
             std::lock_guard<std::mutex> lk(m_);
-            std::string tail = TailForPrompt(committed_, 200);
-            if (!tail.empty()) prompt += (prompt.empty() || prompt.back() == ' ' ? "" : " ") + tail;
+            prompt = TailForPrompt(committed_, 200);
         }
+        const std::string& prefill = runLang == "pl" ? opts.prefillPl : opts.prefillEn;
+        if (!prefill.empty()) prompt += (prompt.empty() || prompt.back() == ' ' ? "" : " ") + prefill;
         if (!prompt.empty()) wp.initial_prompt = prompt.c_str();
 
         auto t0 = std::chrono::steady_clock::now();
@@ -503,7 +512,30 @@ void Transcriber::Worker() {
         if (silenceEnd && trailingQuiet > 2) nRun = std::max(n - (trailingQuiet - 2) * kFrame, size_t(kRate) + kRate / 5);
         int rc = whisper_full(ctx, wp, pending.data(), int(nRun));
         lastStepSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (rc != 0 || abort_) continue;
+        if (abort_) continue;
+        if (rc != 0) {
+            // A persistent error (allocation failure, GPU device loss) used to retry every 50 ms forever
+            // behind frozen captions. Show it, back off, and after 3 in a row drop the stuck utterance.
+            ++failStreak;
+            retryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(std::min(failStreak, 5));
+            if (failStreak >= 3) {
+                pending.clear();
+                lastRunSize = 0;
+                stickyLang.clear();
+                candidateLang.clear();
+            }
+            {
+                wchar_t buf[160];
+                std::lock_guard<std::mutex> lk(m_);
+                swprintf(buf, 160, L"!! Inference error %d (%d in a row)%ls · %ls", rc, failStreak,
+                         failStreak >= 3 ? L", audio dropped" : L"", modelName_.c_str());
+                if (failStreak >= 3) tentative_.clear();
+                status_ = buf + backendLabel;
+            }
+            Notify();
+            continue;
+        }
+        failStreak = 0;
 
         const int nseg = whisper_full_n_segments(ctx);
         std::vector<std::string> texts(nseg);
@@ -536,7 +568,7 @@ void Transcriber::Worker() {
         langShown = runLang;
         // Lock the language only when two consecutive detections (the later on >= 3 s of audio)
         // agree: small models often misdetect the first second or two (Polish heard as German).
-        if (autoLang && stickyLang.empty() && lang) {
+        if (autoLang && stickyLang.empty() && langVoted) {
             if (n >= size_t(kRate) * 3 && candidateLang == lang) stickyLang = lang;
             else candidateLang = lang;
         }
