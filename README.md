@@ -2,7 +2,7 @@
 
 A single-EXE Windows overlay that shows a live transcript of an audio input, using [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the CPU (or, in the Vulkan variant, on a GPU). Intended use: live subtitles for a speaker at an AV desk, optionally translated to English. No installer, no runtime DLLs, no network access, no IPC. Transcription is entirely local.
 
-- Always-on-top, borderless window showing the transcript as white, black-outlined text (Candara Bold), with a selectable background (dark grey, black, chroma green, transparent), roll-up line limit and a clean-output mode for capture by a projector, vMix or OBS.
+- Always-on-top, borderless window showing the transcript as outlined text (by default white with a black outline, Candara Bold; font, colours and outline are set in Display), with a selectable background (dark grey, black, chroma green, transparent), roll-up line limit and a clean-output mode for capture by a projector, vMix or OBS.
 - Input device, input channel and model are picked from a tray-icon menu (model via the standard Open File dialog).
 - Settings are stored in the registry under `HKCU\Software\WhisperLive`.
 
@@ -15,7 +15,7 @@ Target: subtitles from a speaker's audio feed onto a projector, or into vMix/OBS
 1. Plug the feed into the PC as a Windows capture device (USB interface, Dante Virtual Soundcard, sound-card line in). Use the PC's shared-mode device; the app uses WASAPI shared mode.
 2. Start the EXE (see "Which EXE"). With no model configured, the Open File dialog appears: pick a `ggml-*.bin` (see "Choosing a model"). The app then lives in the tray.
 3. Right-click the tray icon (or right-click the window) and choose Microphone, then the interface. Choosing an explicit device is what enables the 5 s auto-retry after a dropout; "System default" follows whatever Windows calls default.
-4. Input channel: if the interface has several channels, choose the one carrying the speaker (Channel 1..64). "Mix all channels" sums all of them (scaled by 1/sqrt(N), so one live channel is not attenuated by N). Check the green level bar at the top of the window moves with the speaker.
+4. Input channel: if the interface has several channels, choose the one carrying the speaker (Channel 1..64). "Mix all channels" asks Windows for a mono 16 kHz stream, so Windows' own downmix applies (if the device rejects that, the app's fallback converter sums the channels scaled by 1/sqrt(N), so one live channel is not attenuated by N). Check the green level bar at the top of the window moves with the speaker.
 5. Language: set the speaker's language explicitly if it is known (auto-detect works but can pick wrongly on short phrases). Tick "Translate to English" only for a multilingual model (see the model table).
 6. Display > Background, per target:
    - Projector or confidence monitor: "Black (luma key / projector)" or "Dark grey". Dark grey is the only background where Opacity applies.
@@ -36,6 +36,7 @@ The status line (hidden by Clean output) reads: `<capture state> · <model> · <
 - `!! TOO SLOW: skipped N s of audio - use a smaller model or Fast mode`: more than 8 s of audio had queued, so the app dropped everything but the last 2 s and cleared its working buffer. The warning stays on the status line for 30 s. Subtitles missed that audio; switch model/Fast mode.
 - Capture trouble is shown in the capture-state part, and the app retries on its own: "Selected microphone not found - retrying", "Microphone disconnected - retrying", "No audio from device (stalled) - retrying" (no packets for 4 s). An explicitly chosen device is retried every 5 s; with "System default" it follows default-device changes (checked every 2 s) and retries a failing default at most every 10 s.
 - `Channel N not on <device> (has M)`: the chosen channel does not exist on this device. Capture fails visibly instead of mixing; fix it in Input channel.
+- `!! Inference error N (K in a row) · <model>`: whisper failed on a pass. The app backs off 1-5 s between retries; after 3 in a row it drops the stuck audio (the line then adds ", audio dropped") and carries on. A successful pass clears it.
 - `Model load failed: <reason> - still using <old model>`: a failed model load (bad file, out of memory) keeps the previous model running. The message stays on the status line until the next transcription step overwrites it.
 - Right after a model loads, the status shows `<model> · multilingual|English-only · CPU` or `· GPU: <device name>`. It is replaced by the step line after the first pass.
 - A tray left click only ever shows a hidden window; hiding is the tray-menu item "Hide window" only. Esc does nothing. If the output monitor is unplugged or its resolution changes (`WM_DISPLAYCHANGE`), a window left mostly off-screen is moved back to the default position.
@@ -116,10 +117,10 @@ Tray icon: left click only shows a hidden window (it never hides it); right clic
 Tray menu (right-click the tray icon or the window):
 
 - Microphone: system default or a specific capture device (the list is rebuilt each time the menu opens). "System default" follows Windows: every 2 s the app compares the current default capture device with the one in use and restarts capture if it changed, or if capture is not running (a failing default is retried at most every 10 s). An explicitly chosen device is never replaced by another one; if it drops out, capture is retried every 5 s with the status "Selected microphone not found - retrying" or "Microphone disconnected - retrying". Choosing a different device resets the input channel to mix.
-- Input channel: "Mix all channels" or Channel 1..64 of the device (the list uses the device's channel count once known; it is up to 64, split in columns of 16). The mix is scaled by 1/sqrt(channels) (power-preserving). A single channel is read with the device's mix format and resampled to 16 kHz. If the saved channel is higher than the device has, capture fails with "Channel N not on <device> (has M)" rather than falling back to the mix. A working single-channel capture shows "<device> · ch N" in the status.
+- Input channel: "Mix all channels" or Channel 1..64 of the device (the list uses the device's channel count once known; it is up to 64, split in columns of 16). The mix is normally Windows' own downmix (`AUTOCONVERTPCM`); only on the fallback converter path (device rejected that) is it summed and scaled by 1/sqrt(channels), power-preserving. A single channel is read with the device's mix format and resampled to 16 kHz. If the saved channel is higher than the device has, capture fails with "Channel N not on <device> (has M)" rather than falling back to the mix. A working single-channel capture shows "<device> · ch N" in the status.
 - Load model...: choose a `ggml-*.bin`. If loading fails, the previous model stays active.
-- Language: only Polish and English are offered. "Auto" chooses between exactly those two (it scores the Polish and English language logits itself, so a small model can no longer call Polish German or Korean). Disabled for `.en` models. Any other value in the registry is treated as Auto.
-- Prefill (initial prompt)…: two texts, one for English and one for Polish, given to Whisper as its initial prompt before every decode in that language. Use for names, jargon and spelling you expect. About 400 characters max; line breaks become spaces. In Auto mode the matching text is used for the language chosen on each pass. Caveat: with small models Whisper occasionally echoes the prefill when the audio is quiet, so keep it to real vocabulary. Stored as `PrefillEn` / `PrefillPl`.
+- Language: only Polish and English are offered. "Auto" chooses between exactly those two: `DetectPlEn` scores the Polish and English language logits itself on every pass until the language locks, so a small model can no longer call Polish German or Korean. Disabled for `.en` models. Any other value in the registry is treated as Auto.
+- Prefill (initial prompt)…: two texts, one for English and one for Polish, given to Whisper as its initial prompt on every decode in that language. If "Use previous text as context" is on, the transcript tail comes first and the prefill last, because Whisper keeps only the last ~223 prompt tokens: on overflow the old tail is cut, not the prefill. Use for names, jargon and spelling you expect. About 400 characters max; line breaks and runs of blanks become one space. In Auto mode the matching text is used for the language chosen on each pass. Caveat: with small models Whisper occasionally echoes the prefill when the audio is quiet, so keep it to real vocabulary. Stored as `PrefillEn` / `PrefillPl`. While this or any other settings or file dialog is open, the tray and menu only bring that dialog forward; nothing else runs until it is closed.
 - Display → Font, colours, outline, alignment…: font face (any installed TrueType font; default Candara Bold), size, bold, final-text colour, draft colour, outline colour, outline width (% of line height), left/centre/right alignment, extra line gap. Apply previews live on the caption window; Cancel restores the old look.
 - Translate to English (multilingual models only).
 - Fast mode: shrinks the encoder context to the audio actually buffered. Lower latency and CPU use, less accurate.
@@ -130,7 +131,7 @@ Tray menu (right-click the tray icon or the window):
   - Opacity: 100 to 50 % (default 90). Greyed out unless the background is Dark grey: the keyed backgrounds are always drawn 100 % opaque so a keyer downstream does not see the key colour blended with what is behind the window.
   - Clean output (hide status line and meter).
   - Final text only (hide grey draft).
-  - Larger text / Smaller text: 2 pt steps, 8-96 pt.
+  - Larger text / Smaller text: 2 pt steps, 8-160 pt.
   - Snap to bottom of this monitor: the work area width minus a 16 px (DPI-scaled) margin on each side, at the bottom, tall for the line limit (3 lines when filling).
 - Hide window / Show window.
 - Copy transcript, Save transcript..., Clear transcript.
@@ -147,7 +148,7 @@ Window and keys:
 ### Text rendering and transparent mode
 
 - Transcript font: Candara Bold, greyscale anti-aliasing (ClearType fringes look wrong next to a black outline). If Candara is missing GDI substitutes a similar face. The status line is Segoe UI 9 pt.
-- Committed text is white; tentative text is light grey. Both have a black outline, drawn by stamping the text at offsets on rings around the position (radius about 7.5 % of the line height, at least 2 px) and then drawing the fill on top.
+- By default committed text is white and tentative text light grey RGB(175,175,182), both with a black outline; text, draft and outline colours are configurable in Display → Font, colours, outline, alignment…. The outline is drawn by stamping the text at offsets on rings around the position and then drawing the fill on top. Its radius is the outline width (default 8 % of the line height, 0-25 %, at least 2 px; 0 % turns it off).
 - Backgrounds: Dark grey RGB(18,18,22), Black RGB(0,0,0), Chroma green RGB(0,177,64) (#00B140), Transparent. The window is a layered window; Opacity applies only to Dark grey (the others use alpha 255).
 - "Transparent (text only)" is a colour-keyed layered window (key colour RGB(0,0,1)). The background becomes fully transparent, so only the outlined text, the status line (outlined in this mode only) and the level bar are visible. Saved as `Background` = 3.
 - With a line limit, the clip top is inset by the outline width so the descender outlines of the hidden line above do not show.
@@ -169,7 +170,7 @@ Extra rules, all in `src/transcriber.cpp`:
 - Paragraph break: after a silence commit, if the pause until the next speech (or the continued silence) reaches 2 s, a newline is committed. The pause is measured in audio samples, not wall-clock time.
 - Trailing silence is trimmed to about 0.2 s before the final pass of an utterance (never below 1.2 s of audio in total); long silent tails make Whisper invent text such as "Thank you.".
 - A lone click or pop (fewer than 0.2 s of voiced frames) followed by at least 0.8 s of silence is discarded without running Whisper.
-- Auto language: whisper.cpp runs a separate language-detection encoder pass on every call in auto mode. Instead, the language is locked once two consecutive detections agree (the later one on at least 3 s of audio) and reused for the rest of the utterance. It is forgotten at the next commit, on microphone restart, and when language or translate changes. Steps before the 3 s mark still use auto-detect.
+- Auto language: whisper.cpp cannot restrict auto-detect to a language subset, so until the language is locked every pass calls `DetectPlEn`, which compares the Polish and English language logits and picks one of the two. The language locks once two consecutive detections agree (the later one on at least 3 s of audio) and is reused for the rest of the utterance. A failed detection falls back to the last candidate (or English) and does not count as a vote. The lock is forgotten at the next commit, on microphone restart, and when language or translate changes.
 - Fast mode limits the encoder context to the buffered audio (plus 128 units of 20 ms), capped at 1500.
 
 A simple adaptive energy gate (noise floor falls fast, rises about 5 % per second) keeps pure silence away from Whisper. Whisper annotations such as `[BLANK_AUDIO]`, `(music)`, `*applause*` and note symbols are dropped, segments with no-speech probability of 0.6 or more are dropped, and (only if "Use previous text as context" is on) the tail of the committed text is passed back as a prompt for continuity. Degenerate loops such as `7.1-1-1-1…` are collapsed (units of 2–8 bytes repeated 6+ times, single characters 12+ times). Auto-detected language is locked for an utterance only after two consecutive detections agree; with small models, set the language explicitly for live use. Auto only ever picks Polish or English.
@@ -192,12 +193,11 @@ Registry key `HKCU\Software\WhisperLive`, written on every change and at exit. V
 | `Language` | REG_SZ | `auto` or a code from the Language menu (`en`, `pl`, ...). Default `auto`. |
 | `Translate` | REG_DWORD | 0/1, default 0. |
 | `Fast` | REG_DWORD | 0/1, default 0. |
-| `UsePrompt` | REG_DWORD | 0/1, default 0 ("Use previous text as context"). Appended after the prefill text. |
+| `UsePrompt` | REG_DWORD | 0/1, default 0 ("Use previous text as context"). Placed before the prefill text in the prompt. |
 | `PrefillEn`, `PrefillPl` | REG_SZ | Prefill text per language (see above). |
-| `FontName`, `FontPt`, `FontBold` | REG_SZ / DWORD | Caption font (default `Candara`, 18, 1). |
+| `FontName`, `FontPt`, `FontBold` | REG_SZ / DWORD | Caption font (default `Candara`, 18, 1). `FontPt` is clamped 8-160. |
 | `ColText`, `ColDraft`, `ColOutline` | REG_DWORD | COLORREF (0x00BBGGRR). Defaults white, light grey, black. |
 | `OutlinePct`, `Align`, `LineGapPct` | REG_DWORD | Outline width % of line height (default 8), 0/1/2 = left/centre/right, extra line gap %. |
-| `FontPt` | REG_DWORD | Transcript size in points, clamped 8-96, default 18. |
 | `Opacity` | REG_DWORD | Percent, clamped 30-100, default 90 (menu offers 100-50; only applied on Dark grey). |
 | `Background` | REG_DWORD | 0 Dark grey (default), 1 Black, 2 Chroma green, 3 Transparent. |
 | `CleanOutput` | REG_DWORD | 0/1, default 0. |
@@ -316,4 +316,5 @@ Other limits:
 - Whisper hallucinates on noise, music and near-silence (typically "Thank you." or repeated phrases). The energy gate is simple and adaptive: it can clip very quiet speech or pass loud non-speech. Trailing-silence trimming, the lone-click discard, the stock-phrase filter and repetition collapse reduce this but do not remove it. There is no neural VAD. The stock-phrase list is fixed and short.
 - Re-transcribing the pending buffer repeatedly means tentative text can change until committed, and committed text is not revised. "Final text only" hides the changes but delays the text.
 - Audio capture asks WASAPI for 16 kHz mono through `AUTOCONVERTPCM` so Windows does the conversion. If a device rejects that, the app falls back to the device mix format and downmixes/resamples itself with a simple resampler, which is lower quality. Single-channel capture always uses the self-resampling path (4th-order low-pass plus linear resampler).
+- The Display and Prefill dialogs have only been tried under Wine. Prefill is a hint, not a constraint: with small models Whisper can echo it back on quiet or silent audio, so keep it to real names and terms. Long prefill plus "Use previous text as context" can also overflow the prompt (see Prefill above).
 - Windows 10/11 x64 only. No installer, no auto-start, no portable-settings mode (registry only).
