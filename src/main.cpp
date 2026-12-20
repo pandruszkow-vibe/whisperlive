@@ -47,6 +47,7 @@ enum : UINT {
     ID_SNAP_BOTTOM,
     ID_DISPLAY_DLG,
     ID_PREFILL_DLG,
+    ID_OPEN_LOG,
     ID_CHAN_MIX = 500,
     ID_CHAN_BASE = 501,  // 501..564 = channel 1..64 (Dante Virtual Soundcard goes to 64)
     ID_BG_BASE = 190,    // 190..193 backgrounds
@@ -633,6 +634,7 @@ void ShowMenu(POINT pt) {
     AppendMenuW(m, MF_STRING, ID_COPY, L"Copy transcript\tCtrl+C");
     AppendMenuW(m, MF_STRING, ID_SAVE, L"Save transcript…\tCtrl+S");
     AppendMenuW(m, MF_STRING, ID_CLEAR, L"Clear transcript");
+    AppendMenuW(m, MF_STRING, ID_OPEN_LOG, L"Open diagnostic log");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -741,6 +743,13 @@ void OnCommand(UINT id) {
             SaveSettings(g.cfg);
             InvalidateRect(g.hwnd, nullptr, FALSE);
             break;
+        case ID_OPEN_LOG: {  // %TEMP%\WhisperLive.log, written by the transcriber (devices, per-pass timing)
+            wchar_t dir[MAX_PATH];
+            DWORD n = GetTempPathW(MAX_PATH, dir);
+            if (n && n < MAX_PATH)
+                ShellExecuteW(g.hwnd, L"open", (std::wstring(dir) + L"WhisperLive.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
         case ID_EXIT: DestroyWindow(g.hwnd); break;
     }
 }
