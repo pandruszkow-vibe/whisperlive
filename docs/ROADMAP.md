@@ -32,7 +32,7 @@ Measured on the E595 (medium Q5_0, Vulkan, 2026-12-20): the GPU **is** used, but
 ## Phase 3: Fit the service structure 💤
 | # | Item |
 |---|---|
-| 3.1 | Music handling: during worship songs WhisperLive burns GPU on singing and hallucinates. Options: neural VAD (whisper.cpp's Silero VAD, about 885 KB, could be embedded as a resource) and a "captions during music" off switch. ❓ whether lyrics should be captioned at all (VideoPsalm already shows them) |
+| 3.1 | Music handling: WhisperLive is for speech (sermons), not worship songs (owner, 2026-12-20; the worship recording is a contrast sample). During songs it burns GPU and emits hallucinated or looped text. Suppress captions on music: neural VAD (whisper.cpp's Silero VAD, about 885 KB, could be embedded as a resource) and/or an operator "music: captions off" toggle or hotkey |
 | 3.2 | Operator hotkey to blank/unblank captions (backlog #19) |
 | 3.3 | Text-file / SRT output for OBS/vMix/VideoPsalm overlays (backlog #18; ❓ scope) |
 | 3.4 | Profanity/mask list, URL-hallucination filter (backlog #16, #20) |
