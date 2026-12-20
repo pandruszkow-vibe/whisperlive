@@ -21,3 +21,6 @@ User rule: no Co-Authored-By-style headers; prefix the commit body with "🖥️
 
 ## Evidence / verification
 `git log --format=%B | grep -ci co-authored` = 0 at `0a06af2`.
+
+## Note, 2026-12-20
+The repo now has a remote: private GitHub repo `pandruszkow-vibe/whisperlive` (default branch `master`). Later commits follow the same rule (body starts "🖥️ ", no trailers). Commits written by a Sonnet subagent say so in the body ("Written by a Sonnet subagent, reviewed and committed by Opus 5.5").

@@ -1,5 +1,7 @@
 # Testing: harness, history, results, and the real-Windows checklist
 
+> Update 2026-12-20: one real-Windows machine (ThinkPad E595, Vega 8) has now been used for performance and Vulkan device checks; the rest of this file still describes Wine-only results unless stated.
+
 Everything here ran under **Wine 9.0 on Ubuntu 24.04 in a 2-core cloud VM**. Read every result with that in mind.
 
 ## 1. Harness
@@ -33,7 +35,7 @@ Screenshots: `import -window root out.png` on the Xvfb display. Menus were opene
 | JFK sample, EN | `--wav wl/test.wav`, tiny.en / tiny / small.en | Clean transcript (outputs `test-data/outputs/wl/out*.txt`) |
 | Real WASAPI path | Pulse virtual mic + `paplay` | Transcript matches the WAV run (`out_wasapi.txt`) |
 | Compat EXE | `--wav` | Same transcript (`out_compat.txt`) |
-| Vulkan EXE | lavapipe prefix | Status shows GPU label; transcript OK |
+| Vulkan EXE | lavapipe prefix | **Corrected 2026-12-20.** The earlier claim "Status shows GPU label; transcript OK" was wrong. By default ggml-vulkan ignores CPU-type Vulkan devices, so under Wine the EXE runs on CPU ("CPU (no usable Vulkan GPU found)"). With `GGML_VK_VISIBLE_DEVICES=0` lavapipe is selected ("GPU: llvmpipe") but the first encode took 33 s and failed (rc -6) and a longer run segfaulted. Only device selection is testable under Wine; Vulkan inference is not. |
 | Channel select | multichannel WAV in `/root/.wine-chan` | Correct channel; out-of-range channel shows the error text |
 | PL/DE/EN espeak, auto/explicit/translate | `smoke/runall.sh`, `run2.sh` | See §3 |
 | Silence (s3/s15) | `--wav` | No hallucinated text after the gate + filters |
@@ -98,6 +100,16 @@ Reading:
 - The prefill clearly pulls vocabulary: "Łodzi" appears and "dobry" is restored.
 - It also injects words that weren't spoken ("Łodzi" replaced "Edynburgu").
 - That is the expected double edge: **prefill must contain only genuinely expected vocabulary.**
+
+## 3a. Test tooling added 2026-12-13..20
+
+- **Docker image `whisperlive-env:24.04`**, built from `tools/docker/Dockerfile` (Ubuntu 24.04, MinGW-w64 posix, cmake, ninja, glslc, Vulkan headers, mesa lavapipe, wine 9, xvfb, xdotool, imagemagick, pulseaudio, espeak-ng, sox, ffmpeg). See ENVIRONMENT-REBUILD.md "Quickest route".
+- **Wine must run as the host uid** (`docker run --user $(id -u):$(id -g)`, `XDG_RUNTIME_DIR=/tmp/xdg`, `HOME=/tmp/h`), otherwise Wine refuses a prefix owned by another uid. whisper.cpp v1.9.6 and the models sit outside the repo (the `whisperlive-work` directory in the lead's setup).
+- **`tools/test/p0test.sh EXE display|prefill OUTDIR`**: dialog-exit regression. Opens a settings dialog, lets `--test-exit-after` destroy the window under it, and fails (exit 1, screenshot) if the process is still alive after 60 s. Paths overridable with `WL_WORK` and `WL_REPO`.
+- **`tools/test/colourtest.sh EXE BG COLTEXT_DWORD OUTPNG`**: sets Background and ColText in the registry, runs `en_test.wav`, screenshots mid-run (colour-key check for 4d3b80c).
+- **`--bench`** (890989f, 8d5bd85): `WhisperLive[-vulkan].exe --bench <wav> --model <ggml.bin> [--lang pl|en] [--cpu] [--no-flash-attn] [--threads N] [--out path]` times whisper passes per buffer length with Fast mode on and off; **`tools/run-bench.bat`** runs the thread-count, flash-attention and CPU-only series per medium/large model beside it. Runs before any UI or registry access.
+- **Diagnostic logs** (e6546be): `%TEMP%\WhisperLive.log` (backend devices, status label, one line per decode pass, lag-guard drops; 4 MB cap) and `%TEMP%\WhisperLive-stderr.log` (ggml-vulkan device lines); tray menu "Open diagnostic log" (a21f800).
+- **First real-Windows data (2026-12-20)** is summarised in KNOWN-ISSUES-AND-RISKS §3 risk 1.
 
 ## 4. Known test gaps (ordered by risk)
 

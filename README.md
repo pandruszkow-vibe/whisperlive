@@ -263,6 +263,10 @@ cmake --build build-vulkan -j
 
 `vulkan-1.dll` is not linked: `libvulkan-1.a` in the build tree is the small shim compiled from `cmake/vk_loader_shim.c`, which resolves `vkGetInstanceProcAddr` from System32's `vulkan-1.dll` with `LoadLibraryEx` on first use.
 
+### Docker (quickest on Linux)
+
+`docker build -t whisperlive-env:24.04 tools/docker` gives an image with every tool below preinstalled (MinGW-w64 posix, cmake, ninja, glslc, Vulkan headers). Mount the repo and a whisper.cpp v1.9.6 checkout, run it with `--user $(id -u):$(id -g)`, and use the same cmake commands as in the sections here. `handover/docs/ENVIRONMENT-REBUILD.md` has an example.
+
 ### Linux cross-compile (MinGW-w64)
 
 ```sh
@@ -296,6 +300,10 @@ cmake --build build
 
 ## Testing
 
+The Wine test environment is available as a Docker image: `docker build -t whisperlive-env:24.04 tools/docker` (Ubuntu 24.04, MinGW-w64, cmake, ninja, glslc, wine 9, xvfb, pulseaudio, espeak-ng, sox). Run Wine in it as the host uid (`docker run --user $(id -u):$(id -g)`, `XDG_RUNTIME_DIR=/tmp/xdg`, `HOME=/tmp/h`); Wine refuses a prefix owned by another uid. `tools/test/p0test.sh` (dialog-exit regression) and `tools/test/colourtest.sh` (colour-key check) are run the same way; both honour `WL_WORK` and `WL_REPO`. See `handover/docs/TESTING.md`.
+
+Under Wine the Vulkan EXE runs on CPU unless `GGML_VK_VISIBLE_DEVICES=0` selects lavapipe, and lavapipe's encode is too slow and unstable to use, so Vulkan inference can only be tested on real hardware.
+
 `tools/wine_smoke_test.sh` runs the Windows EXE under Wine with a WAV file as the audio source and checks that a transcript comes out.
 
 ```sh
@@ -311,12 +319,12 @@ tools/wine_smoke_test.sh EXE MODEL WAV LANGUAGE TRANSLATE BUDGET_SECONDS OUTDIR 
 
 ## Limitations
 
-Tested only under Wine 9 on Linux: Xvfb as display, a PulseAudio fake microphone (and WAV files via `--wav`), and lavapipe (software Vulkan) for the Vulkan build. Nothing has been run on real Windows. Things that therefore need checking on a real machine before relying on it live:
+Tested almost entirely under Wine 9 on Linux: Xvfb as display, a PulseAudio fake microphone (and WAV files via `--wav`). Lavapipe (software Vulkan) is not a usable Vulkan test target (see GPU detection below). The only real-Windows run so far (2026-12-20) was one ThinkPad E595 (Ryzen 5 3500U, Radeon Vega 8, Windows 10 Pro 19045), used for performance and Vulkan device checks. Things that therefore need checking on a real machine before relying on it live:
 
 - Candara rendering: Wine substitutes another face, so glyph shapes, line height and the outline look are unverified (and Snap to bottom / line-limit heights depend on the real font metrics).
 - Explorer tray behaviour: click handling (the duplicate-event suppression), icon re-add after an Explorer restart, tooltip.
 - Real audio interfaces and Dante: WASAPI shared-mode capture on real devices, multichannel interfaces (channel select up to 64), the 4 s stall detection, 5 s retry after unplug, default-device following.
-- GPU detection: whether `WhisperLive-vulkan.exe` finds the real GPU, shows `GPU:`/`iGPU: <name>` and is actually faster; the fallback to CPU when no Vulkan driver exists. Under Wine only device selection could be checked: forcing lavapipe with `GGML_VK_VISIBLE_DEVICES=0` gets it selected, but its first encode took 33 s and failed and a longer run crashed, so Vulkan inference is untested. A first real-hardware report (ThinkPad E595, Radeon Vega 8, AMD Adrenalin) ran small/medium no faster than CPU; the cause is not yet known (see the diagnostic log above).
+- GPU detection: whether `WhisperLive-vulkan.exe` finds the real GPU, shows `GPU:`/`iGPU: <name>` and is actually faster; the fallback to CPU when no Vulkan driver exists. Under Wine only device selection could be checked: forcing lavapipe with `GGML_VK_VISIBLE_DEVICES=0` gets it selected, but its first encode took 33 s and failed and a longer run crashed, so Vulkan inference is untested. The first real-hardware run (ThinkPad E595, Radeon Vega 8 iGPU with about 2.3 GB reserved, one 8 GB DDR4-2400 DIMM, AMD Adrenalin) showed the Vulkan build using the Vega ("device type 2", "using Vulkan0 backend" in the log). With medium Q5_0 a pass took about 0.9 s plus 0.24 s per buffered second with Fast mode, or about 5.5 s flat without it; caption latency was 1.5 to 6 s, with one lag-guard drop of 7.8 s. Nothing below medium was acceptable for Polish on that machine. This is one iGPU only: NVIDIA, discrete AMD, Intel and hybrid laptops are untested. Decode loops (for example tiny emitting 220 tokens for 2 s of audio in `--bench`) can make a single pass take far longer than these figures.
 - SmartScreen: the EXEs are unsigned, so expect a warning.
 - DPI on mixed-scale monitors: the window handles `WM_DPICHANGED`, but moving between monitors of different scale and Snap to bottom are untested.
 - Window capture of the layered window in vMix/OBS (chroma/luma key and the Transparent background) and projector output behaviour.

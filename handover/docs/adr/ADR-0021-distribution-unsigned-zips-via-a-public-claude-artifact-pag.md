@@ -25,3 +25,6 @@ The user asked: "Prep an EXE build to test out. Publish as artifact." He then ma
 
 ## Evidence / verification
 docs/ARTIFACTS-AND-DISTRIBUTION.md.
+
+## Note, 2026-12-20
+Test builds since 2026-12-13 went to the owner directly in chat; they are not on the public page, which is unchanged. A GitHub pre-release `testbuild-0a06af2` on `pandruszkow-vibe/whisperlive` now holds the 0a06af2 zips (the GitHub Releases alternative above, in limited use).

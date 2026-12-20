@@ -1,5 +1,30 @@
 # Rebuilding the development + test environment
 
+## Quickest route (2026-12): Docker
+
+The image mirrors §1 below (Ubuntu 24.04, MinGW-w64 posix, cmake, ninja, glslc, Vulkan headers, lavapipe, wine 9, xvfb, xdotool, imagemagick, pulseaudio, espeak-ng, sox, ffmpeg).
+
+```bash
+docker build -t whisperlive-env:24.04 tools/docker
+# build (whisper.cpp v1.9.6 checkout in ../whisperlive-work/whisper.cpp; see CMakeLists.txt for the option names)
+# variant flags: none = AVX2 (WhisperLive.exe); -DWL_AVX2=OFF = compat; -DWL_VULKAN=ON = Vulkan
+docker run --rm -v "$PWD/..:/cr" -w /cr/whisperlive-work whisperlive-env:24.04 bash -c '
+  git config --global --add safe.directory "*"
+  cmake -S /cr/whisperlive -B cmbuild-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE=/cr/whisperlive/cmake/mingw-w64-x86_64.cmake \
+    -DWHISPER_CPP_DIR=/cr/whisperlive-work/whisper.cpp -DWL_VULKAN=ON
+  cmake --build cmbuild-vulkan -j"$(nproc)"
+  x86_64-w64-mingw32-strip -o dist/WhisperLive-vulkan.exe cmbuild-vulkan/WhisperLive-vulkan.exe'
+# the build runs as root in the container: chown the build dir and dist/ back to your uid afterwards
+# run a test under Wine: as the HOST uid, with XDG_RUNTIME_DIR=/tmp/xdg and HOME=/tmp/h
+docker run --rm -v "$PWD/..:/cr" --user $(id -u):$(id -g) -e WL_WORK=/cr/whisperlive-work -e WL_REPO=/cr/whisperlive \
+  whisperlive-env:24.04 bash /cr/whisperlive/tools/test/p0test.sh /cr/whisperlive-work/cmbuild-avx2/WhisperLive.exe display /cr/whisperlive-work/out-p0
+```
+
+Wine refuses a prefix owned by another uid, hence `--user`. The scripts create `XDG_RUNTIME_DIR` and `HOME` themselves; Xvfb is started by the script on `:98`.
+
+The original, from-scratch route follows unchanged.
+
 The originating sandbox was a Claude cloud workspace with these properties:
 - Ubuntu 24.04.5 LTS, x86-64, 2 vCPU, no GPU, root.
 - Network through an allowlist: apt, pip, npm, GitHub and Hugging Face worked; arbitrary hosts were refused from the shell.

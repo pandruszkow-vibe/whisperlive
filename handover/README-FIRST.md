@@ -1,3 +1,5 @@
+> **This package is the 0a06af2 snapshot (2026-12-13). For the current state read `docs/HANDOVER-2026-12-20.md` and `docs/ROADMAP.md` first**; the other files here are kept as written, with status marks added in KNOWN-ISSUES-AND-RISKS.md and BACKLOG.md.
+
 # WhisperLive: handover package. READ THIS FIRST
 
 Audience: a Claude Opus instance picking this project up cold, in a different session or environment, with no memory of the original conversation.
