@@ -166,6 +166,7 @@ Incoming audio (16 kHz mono) accumulates in a pending buffer. Roughly every 0.6 
 - the buffer exceeds 8 s and holds at least 2 segments: all but the last segment are committed (partial commit);
 - the buffer exceeds 25 s (Whisper's window is 30 s): everything is committed.
 - (slow hardware) the next pass is predicted to take longer than the 2.5 s latency target, the buffer holds at least 3 s and at least 2 segments, and the cut would be at least 1 s into the buffer: all but the last segment are committed, earlier than 8 s (adaptive partial commit, below).
+- the buffer is one single segment (no partial cut possible) and exceeds 10 s (6 s when the adaptive rule is due): everything is committed, accepting that a word at the very end may be cut (single-segment commit).
 
 Extra rules, all in `src/transcriber.cpp`:
 
@@ -181,6 +182,7 @@ Filters (`src/textfilter.h`, applied in `src/transcriber.cpp`):
 
 - Hallucination filter: a segment whose whole text (lower-cased, edge punctuation stripped) equals a stock phrase from a built-in list ("thank you", "thanks for watching", "please subscribe", "bye", "you", Amara.org subtitle credits, and some Polish, German, French, Russian, Spanish and Japanese equivalents) is dropped only if the audio under that segment is quiet (RMS under 1.5 x the voice threshold) or its no-speech probability is above 0.3. The same words spoken loudly are kept.
 - Repetition collapse: if a segment is one phrase of 1-4 words repeated 4 or more times back to back, it is replaced by one copy.
+- Repeat filter across segments (`DedupeSegments`): whisper emits each repeat of a decode loop as its own segment. Within a pass, and against the end of the committed text, a segment is dropped if it repeats the previous kept one (exact after lower-casing and stripping punctuation, including the first repeat: aimed at speech, not songs), if it is a near duplicate (one contains the other, shorter at least 80 % of the longer), or if the last segment is a truncated prefix of the previous one ("I do pobo"). A leading word of 5+ bytes equal to the previous segment's last word is removed ("czasami czasami"). Inside one segment, repeated blocks of words are cut to one copy (`CollapsePhraseRuns`). If a pass still yields more than 25 characters per second of fed audio while the token cap was hit (or over 40 chars/s), text beyond that budget is discarded and `LOOP:` is logged. A silence commit resets the repeat memory.
 
 Decode scheduling on slow hardware (`src/transcriber.cpp`, `CostModel`):
 

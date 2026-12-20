@@ -8,6 +8,10 @@
 //   * the buffer exceeds 25 s (whisper's window is 30 s) -> commit everything
 //   * (slow hardware) the next pass is predicted to take longer than kLatencyTarget and the buffer
 //     is >= 3 s with >= 2 segments -> commit all but the last segment, earlier than 8 s
+//   * the buffer is a single segment (no partial cut possible) and exceeds 10 s (6 s when the
+//     adaptive rule is due) -> commit everything
+// Repeats of a decode loop (one segment per repeat) are dropped by textfilter::DedupeSegments, within a
+// pass and against the end of the committed text.
 // Pass cost is fitted online (CostModel); see README "How live text is committed".
 // A simple adaptive energy gate keeps pure silence away from whisper, which otherwise
 // tends to hallucinate ("Thank you.") on empty input.
@@ -42,6 +46,9 @@ const double kLatencyTarget = [] {
 }();
 constexpr double kMinCommitSec = 3.0;    // never commit adaptively below this much buffer
 constexpr double kMaxPartialSec = 8.0;   // the classic partial-commit length (fast hardware)
+constexpr double kMaxSingleSegSec = 10.0;  // one long segment can't be cut partially: commit it whole at this length
+constexpr double kAdaptiveSingleSegSec = 6.0;  // ... or at this length when the next pass would miss the latency target
+constexpr double kMaxCharsPerSec = 25.0;  // real speech is <= ~15 chars/s; more is a decode loop
 constexpr double kGuardMaxSkipSec = 6.0;  // throughput guard never skips a pass once the buffer is this long
 constexpr double kMinSlope = 0.05;       // s of pass time per s of buffer below which cost is "flat"
 
@@ -355,6 +362,7 @@ void Transcriber::Worker() {
     size_t lastSkipMark = 0;
     bool slowLogged = false;
     uint64_t absEnd = 0;          // stream position (samples) of the end of `pending`
+    textfilter::DedupeState dd;   // last kept segment of the committed text (cross-commit repeat filter)
     using Clock = std::chrono::steady_clock;
     // Wall-clock time at which stream position `pos` (samples) was captured (Push time).
     auto arrivalOf = [&](uint64_t pos) {
@@ -504,6 +512,7 @@ void Transcriber::Worker() {
             pending.clear();
             lastRunSize = 0;
             pendingBreak = false;
+            dd = textfilter::DedupeState{};
             stickyLang.clear();
             candidateLang.clear();
             if (nctx) {  // a different model: its pass cost is unknown again
@@ -537,6 +546,7 @@ void Transcriber::Worker() {
             pending.clear();
             lastRunSize = 0;
             pendingBreak = false;
+            dd = textfilter::DedupeState{};
             std::lock_guard<std::mutex> lk(m_);
             tentative_.clear();
         }
@@ -786,8 +796,37 @@ void Transcriber::Worker() {
                 const float rms = b > a ? float(std::sqrt(acc / double(b - a))) : 0.0f;
                 if (rms < 1.5f * voiceThr || nsp > 0.3f) keep = false;
             }
-            texts[i] = keep ? textfilter::CollapseRepetition(textfilter::CollapseCharLoops(t)) : "";
+            texts[i] = keep ? textfilter::CollapsePhraseRuns(textfilter::CollapseRepetition(textfilter::CollapseCharLoops(t))) : "";
             starts[i] = st0;  // 10 ms units
+        }
+        // Whisper emits each repeat of a decode loop as its own segment: drop repeats within this pass
+        // and against the end of the committed text (dd), then sanity-check the speech rate.
+        const bool capHit = [&] {
+            int tt = 0;
+            for (int i = 0; i < nseg; ++i) tt += whisper_full_n_tokens(ctx, i);
+            return tt >= tokenCap - 2;
+        }();
+        std::vector<textfilter::DedupeState> ddTrail;
+        {
+            size_t before = 0;
+            for (auto& t : texts) before += t.size();
+            textfilter::DedupeSegments(texts, dd, &ddTrail);
+            size_t chars = 0, after = 0;
+            for (auto& t : texts) { chars += textfilter::Utf8Len(t); after += t.size(); }
+            if (after < before) LogF("dedupe: dropped repeats, %zu -> %zu bytes\n", before, after);
+            const double fedSec = double(nRun) / kRate;
+            const double cps = double(chars) / fedSec;
+            if (cps > kMaxCharsPerSec && (capHit || cps > 1.6 * kMaxCharsPerSec)) {
+                // still implausibly dense after de-duplication: keep text only up to the speech-rate budget
+                size_t budget = size_t(kMaxCharsPerSec * fedSec), used = 0;
+                for (auto& t : texts) {
+                    const size_t l = textfilter::Utf8Len(t);
+                    if (used + l > budget) t.clear();
+                    else used += l;
+                }
+                LogF("LOOP: %.0f chars/s over %.1f s fed%s, kept %zu chars\n", cps, fedSec, capHit ? " (token cap hit)" : "", used);
+                textfilter::DedupeSegments(texts, dd, &ddTrail);
+            }
         }
         auto join = [&](int from, int to) {
             std::string s;
@@ -817,14 +856,32 @@ void Transcriber::Worker() {
         const bool partialCandidate = !(silenceEnd || n >= size_t(kRate) * 25) && nseg >= 2 && starts[nseg - 1] > 0;
         const bool partialClassic = partialCandidate && n >= size_t(kRate * kMaxPartialSec);
         const bool partialAdaptive = partialCandidate && adaptiveDue && starts[nseg - 1] >= 100;  // cut >= 1 s in
+        const bool singleCommit = !(silenceEnd || n >= size_t(kRate) * 25) && !partialClassic && !partialAdaptive && nseg >= 1 &&
+                                  (n >= size_t(kRate * kMaxSingleSegSec) || (adaptiveDue && n >= size_t(kRate * kAdaptiveSingleSegSec)));
         if (silenceEnd || n >= size_t(kRate) * 25) {
             const std::string all = join(0, nseg);
             logCommit(silenceEnd ? "silence" : "hard 25 s", nRun, all);
             commitText(all);
+            // a real pause starts a fresh sentence: only loops (hard cut) carry the repeat state over
+            dd = silenceEnd || ddTrail.empty() ? textfilter::DedupeState{} : ddTrail.back();
             pending.clear();
             lastRunSize = 0;
             pendingBreak = silenceEnd;
             carrySilence = silenceEnd ? trailingQuiet * kFrame : 0;
+            stickyLang.clear();
+            candidateLang.clear();
+            std::lock_guard<std::mutex> lk(m_);
+            tentative_.clear();
+        } else if (singleCommit) {
+            // One long segment (or none cut-able): no partial cut exists, so commit the whole buffer. A
+            // word at the very end may be cut; the alternative (token timestamps + max_len/split_on_word)
+            // costs extra decode time and still needs the same fallback.
+            const std::string all = join(0, nseg);
+            logCommit("single segment", n, all);
+            commitText(all);
+            if (!ddTrail.empty()) dd = ddTrail.back();
+            pending.clear();
+            lastRunSize = 0;
             stickyLang.clear();
             candidateLang.clear();
             std::lock_guard<std::mutex> lk(m_);
@@ -834,6 +891,7 @@ void Transcriber::Worker() {
             size_t cut = std::min(n, size_t(starts[nseg - 1]) * (kRate / 100));
             logCommit(partialClassic ? "partial 8 s" : "partial adaptive", cut, head);
             commitText(head);
+            if (nseg >= 2 && size_t(nseg - 2) < ddTrail.size()) dd = ddTrail[nseg - 2];
             pending.erase(pending.begin(), pending.begin() + cut);
             lastRunSize = pending.size();
             std::lock_guard<std::mutex> lk(m_);

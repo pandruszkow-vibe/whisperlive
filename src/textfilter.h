@@ -171,4 +171,145 @@ inline std::string CollapseCharLoops(const std::string& s) {
     return out;
 }
 
+
+// ---- Repetition across and within segments (whisper emits each loop repeat as its own segment) ----
+
+// Comparison key: lowercase, with all whitespace and punctuation removed.
+inline std::string Key(const std::string& in) {
+    std::string s = Lower(in), o;
+    for (size_t i = 0; i < s.size();) {
+        size_t len = 1;
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (IsEdgePunct(s, i, len) || (c < 0x80 && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')))) { i += len; continue; }
+        o += char(c);
+        ++i;
+    }
+    return o;
+}
+
+inline size_t Utf8Len(const std::string& s) {
+    size_t n = 0;
+    for (char c : s) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+    return n;
+}
+
+inline std::string JoinWords(const std::vector<std::string>& w, size_t from, size_t to, bool lead) {
+    std::string o = lead ? " " : "";
+    for (size_t i = from; i < to; ++i) o += (i > from ? " " : "") + w[i];
+    return o;
+}
+
+// Consecutive repeats of a block of 1..16 words inside one text. Blocks of >= 4 words (a sentence
+// loop), multi-word blocks and single words of >= 5 bytes ("czasami czasami") are reduced to one copy as
+// soon as they repeat; a single short word (< 5 bytes: "no no") keeps two copies.
+inline std::string CollapsePhraseRuns(const std::string& text) {
+    std::vector<std::string> w = SplitWords(text);
+    if (w.size() < 2) return text;
+    std::vector<std::string> k(w.size());
+    for (size_t i = 0; i < w.size(); ++i) k[i] = Key(w[i]);
+    std::vector<std::string> out;
+    size_t i = 0;
+    bool changed = false;
+    while (i < w.size()) {
+        bool done = false;
+        for (size_t n = 1; n <= 16 && i + 2 * n <= w.size() && !done; ++n) {
+            size_t reps = 1;
+            for (;;) {
+                size_t b = i + reps * n;
+                if (b + n > w.size()) break;
+                bool eq = true;
+                for (size_t j = 0; j < n && eq; ++j) eq = !k[i + j].empty() && k[b + j] == k[i + j];
+                if (!eq) break;
+                ++reps;
+            }
+            if (reps < 2) continue;
+            // speech target (sermons, not songs): any consecutive repeat is dropped, but very short
+            // blocks ("no no", "tak tak": < 5 bytes, 1 word) are left alone up to 2 copies
+            size_t keep = 1;
+            if (n == 1 && k[i].size() < 5) keep = 2;
+            if (reps <= keep) continue;
+            for (size_t c = 0; c < keep; ++c)
+                for (size_t j = 0; j < n; ++j) out.push_back(w[i + j]);
+            i += reps * n;
+            if (n >= 4) {  // truncated final copy of a sentence loop ("... Boga. I do pobo")
+                size_t t = 0;
+                while (i + t < w.size() && t < n && (k[i + t] == k[i - reps * n + t] ||
+                       (i + t + 1 == w.size() && k[i + t].size() >= 2 && k[i - reps * n + t].compare(0, k[i + t].size(), k[i + t]) == 0)))
+                    ++t;
+                if (i + t == w.size() && t > 0) i = w.size();
+            }
+            done = changed = true;
+        }
+        if (!done) out.push_back(w[i++]);
+    }
+    if (!changed) return text;
+    return JoinWords(out, 0, out.size(), !text.empty() && text[0] == ' ');
+}
+
+struct DedupeState {
+    std::string key;       // Key() of the last kept segment
+    std::string lastWord;  // Key() of its last word
+    int run = 1;           // how many times in a row that segment has been kept
+};
+
+// Drops segments (sets them to "") that repeat the previous kept segment, within a pass and across
+// the commit boundary (`st` = state at the end of the committed text). Rules:
+//  * exact repeat of the previous kept segment: dropped, including the first repeat (target is speech,
+//    not songs: one repeat lost beats six shown);
+//  * near duplicate (one key contains the other, shorter >= 80 % of longer, shorter >= 8 bytes):
+//    dropped (an earlier, shorter copy from this pass is replaced by the longer one);
+//  * the last segment is a strict prefix of the previous kept one (>= 8 bytes): a truncated final
+//    repeat ("I do pobo"), dropped;
+//  * a leading word of >= 5 bytes equal to the previous kept segment's last word is removed.
+// after[i] (optional) receives the state after segment i, so a partial commit can resume from it.
+inline DedupeState DedupeSegments(std::vector<std::string>& texts, DedupeState st,
+                                  std::vector<DedupeState>* after = nullptr) {
+    if (after) after->assign(texts.size(), st);
+    long prevIdx = -1;  // index in this pass of the segment st.key belongs to (-1: committed earlier)
+    for (size_t i = 0; i < texts.size(); ++i) {
+        if (Key(texts[i]).empty()) { if (after) (*after)[i] = st; continue; }
+        {
+            std::vector<std::string> w = SplitWords(texts[i]);
+            if (!st.lastWord.empty() && !w.empty() && Key(w[0]).size() >= 5 && Key(w[0]) == st.lastWord) {
+                texts[i] = JoinWords(w, 1, w.size(), true);
+                if (Key(texts[i]).empty()) { texts[i].clear(); if (after) (*after)[i] = st; continue; }
+            }
+        }
+        const std::string k = Key(texts[i]);
+        bool drop = false, replacePrev = false;
+        if (!st.key.empty()) {
+            const std::string& pk = st.key;
+            if (k == pk) {
+                drop = true;
+            } else if (i + 1 == texts.size() && k.size() >= 5 && k.size() < pk.size() && pk.compare(0, k.size(), k) == 0) {
+                drop = true;
+            } else if (std::min(k.size(), pk.size()) >= 8) {
+                const std::string& lo = k.size() <= pk.size() ? k : pk;
+                const std::string& hi = k.size() <= pk.size() ? pk : k;
+                if (hi.find(lo) != std::string::npos && lo.size() * 10 >= hi.size() * 8) {
+                    if (k.size() > pk.size() && prevIdx >= 0) replacePrev = true;
+                    else drop = true;
+                }
+            }
+        }
+        if (replacePrev) {
+            texts[prevIdx] = texts[i];
+            texts[i].clear();
+            st.key = k;
+            st.run = 1;
+        } else if (drop) {
+            texts[i].clear();
+        } else {
+            if (k != st.key) { st.key = k; st.run = 1; }
+            prevIdx = long(i);
+        }
+        if (!texts[i].empty() || replacePrev) {
+            std::vector<std::string> w = SplitWords(replacePrev ? texts[prevIdx] : texts[i]);
+            if (!w.empty()) st.lastWord = Key(w.back());
+        }
+        if (after) (*after)[i] = st;
+    }
+    return st;
+}
+
 }  // namespace textfilter
