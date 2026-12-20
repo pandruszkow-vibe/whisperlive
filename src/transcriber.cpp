@@ -6,6 +6,9 @@
 //   * speech is followed by >= 0.8 s of silence  -> commit everything, clear buffer
 //   * the buffer exceeds 8 s and has >= 2 segments -> commit all but the last segment
 //   * the buffer exceeds 25 s (whisper's window is 30 s) -> commit everything
+//   * (slow hardware) the next pass is predicted to take longer than kLatencyTarget and the buffer
+//     is >= 3 s with >= 2 segments -> commit all but the last segment, earlier than 8 s
+// Pass cost is fitted online (CostModel); see README "How live text is committed".
 // A simple adaptive energy gate keeps pure silence away from whisper, which otherwise
 // tends to hallucinate ("Thank you.") on empty input.
 #include "transcriber.h"
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "ggml-backend.h"
@@ -28,6 +32,43 @@ namespace {
 
 constexpr int kRate = WHISPER_SAMPLE_RATE;  // 16000
 constexpr size_t kFrame = kRate / 10;       // 100 ms analysis frames
+
+// Latency budget for one decode pass. On hardware where a pass over a long buffer would exceed
+// it, the pending buffer is committed (all but the last segment) earlier than the usual 8 s.
+// Evaluation knob: env WL_SCHED_TARGET=<seconds> overrides it, 0 switches the scheduler off (classic behaviour).
+const double kLatencyTarget = [] {
+    const char* e = getenv("WL_SCHED_TARGET");
+    return e ? atof(e) : 2.5;  // seconds
+}();
+constexpr double kMinCommitSec = 3.0;    // never commit adaptively below this much buffer
+constexpr double kMaxPartialSec = 8.0;   // the classic partial-commit length (fast hardware)
+constexpr double kGuardMaxSkipSec = 6.0;  // throughput guard never skips a pass once the buffer is this long
+constexpr double kMinSlope = 0.05;       // s of pass time per s of buffer below which cost is "flat"
+
+// Online fit of  pass_time ~ a + b * fed_seconds  (exponentially weighted least squares, with a
+// weak prior on the slope so the fit is sane while all buffers are still similar in length).
+// Fast mode makes cost proportional to the buffer; with Fast off the slope is ~0 (full 30 s window).
+struct CostModel {
+    double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, prior = 0;
+    int count = 0;
+    void Reset(double slopePrior) { *this = CostModel(); prior = slopePrior; }
+    bool Valid() const { return count >= 4; }
+    double Slope() const {
+        if (sw <= 0) return prior;
+        const double sxxc = std::max(0.0, sxx - sx * sx / sw), sxyc = sxy - sx * sy / sw;
+        const double R = 10.0;  // prior weight in (s of buffer)^2 units
+        return std::max(0.0, (sxyc + R * prior) / (sxxc + R));
+    }
+    double Intercept() const { return sw > 0 ? sy / sw - Slope() * sx / sw : 0.0; }
+    double Predict(double bufSec) const { return std::max(0.05, Intercept() + Slope() * bufSec); }
+    void Add(double x, double y) {
+        if (Valid()) y = std::min(y, 3.0 * Predict(x) + 0.5);  // one RAM-starved outlier must not skew the fit
+        const double lambda = 0.92;
+        sw = sw * lambda + 1; sx = sx * lambda + x; sy = sy * lambda + y;
+        sxx = sxx * lambda + x * x; sxy = sxy * lambda + x * y;
+        ++count;
+    }
+};
 
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return {};
@@ -187,6 +228,9 @@ void Transcriber::SetOptions(const Options& o) {
 void Transcriber::Push(const float* s, size_t n) {
     std::lock_guard<std::mutex> lk(m_);
     incoming_.insert(incoming_.end(), s, s + n);
+    pushed_ += n;
+    stamps_.emplace_back(pushed_, std::chrono::steady_clock::now());
+    if (stamps_.size() > 8000) stamps_.pop_front();
     if (incoming_.size() > size_t(kRate) * 120) {  // worker far behind: drop the oldest audio
         incoming_.erase(incoming_.begin(), incoming_.end() - size_t(kRate) * 60);
     }
@@ -303,6 +347,22 @@ void Transcriber::Worker() {
     Options lastOpts;
     int failStreak = 0;           // consecutive non-abort whisper_full failures
     std::chrono::steady_clock::time_point retryAfter{};  // back-off after a failure
+    // --- decode scheduling (see README "How live text is committed")
+    CostModel cost;
+    bool costFast = false;        // Fast setting the model was fitted under
+    bool behind = false;          // last pass overran the budget: only run when a commit is due
+    unsigned passes = 0, skipped = 0, commits = 0;
+    size_t lastSkipMark = 0;
+    bool slowLogged = false;
+    uint64_t absEnd = 0;          // stream position (samples) of the end of `pending`
+    using Clock = std::chrono::steady_clock;
+    // Wall-clock time at which stream position `pos` (samples) was captured (Push time).
+    auto arrivalOf = [&](uint64_t pos) {
+        std::lock_guard<std::mutex> lk(m_);
+        auto it = std::lower_bound(stamps_.begin(), stamps_.end(), pos,
+                                   [](const std::pair<uint64_t, Clock::time_point>& e, uint64_t v) { return e.first < v; });
+        return it == stamps_.end() ? Clock::now() : it->second;
+    };
 
     auto commitText = [&](const std::string& text) {
         std::lock_guard<std::mutex> lk(m_);
@@ -335,6 +395,7 @@ void Transcriber::Worker() {
             // more than 8 s piled up, skip to the last 2 s and tell the operator.
             if (incoming_.size() > size_t(kRate) * 8) {
                 droppedSec += double(incoming_.size() - size_t(kRate) * 2) / kRate;
+                behind = true;
                 incoming_.erase(incoming_.begin(), incoming_.end() - size_t(kRate) * 2);
                 pending.clear();
                 lastRunSize = 0;
@@ -346,6 +407,7 @@ void Transcriber::Worker() {
                 nfCarry.insert(nfCarry.end(), incoming_.begin(), incoming_.end());
                 incoming_.clear();
             }
+            absEnd = pushed_;  // everything pushed so far is now in `pending` (or was discarded)
         }
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -444,12 +506,25 @@ void Transcriber::Worker() {
             pendingBreak = false;
             stickyLang.clear();
             candidateLang.clear();
+            if (nctx) {  // a different model: its pass cost is unknown again
+                cost.Reset(opts.fast ? 0.2 : 0.0);
+                costFast = opts.fast;
+                behind = false;
+                slowLogged = false;
+            }
             {
                 std::lock_guard<std::mutex> lk(m_);
                 incoming_.clear();  // audio queued during loading is stale (and isn't "lag")
             }
             Notify();
             if (!ctx) continue;
+        }
+        if (opts.fast != costFast) {  // Fast mode changes the whole cost curve: refit from scratch
+            cost.Reset(opts.fast ? 0.2 : 0.0);
+            costFast = opts.fast;
+            behind = false;
+            slowLogged = false;
+            LogF("sched: Fast mode %s, cost model reset\n", opts.fast ? "on" : "off");
         }
         if (opts.language != lastOpts.language || opts.translate != lastOpts.translate) {
             stickyLang.clear();
@@ -545,6 +620,35 @@ void Transcriber::Worker() {
 
         if (std::chrono::steady_clock::now() < retryAfter) continue;  // backing off after an inference error
 
+        // ---- scheduling: is an early (adaptive) commit due, and is the machine behind?
+        // Predicted cost of the pass after this one: its buffer is what we have now plus the audio
+        // that arrives while the next pass runs.
+        const double bufSec = double(n) / kRate;
+        const bool modelOk = cost.Valid();
+        const bool costDependsOnBuffer = modelOk && cost.Slope() >= kMinSlope;
+        const double nextCost = modelOk ? cost.Predict(bufSec + cost.Predict(bufSec)) : 0.0;
+        const bool schedOn = kLatencyTarget > 0;
+        const bool adaptiveDue = schedOn && costDependsOnBuffer && bufSec >= kMinCommitSec && nextCost > kLatencyTarget;
+        const bool commitMaybeDue = silenceEnd || bufSec >= kMaxPartialSec || adaptiveDue;
+        // Never skip once the buffer is long: with one long segment no partial commit is possible, and
+        // skipping let a buffer grow to 20 s, whose pass then took 13.8 s and tripped the lag guard (Wine eval).
+        if (schedOn && behind && !commitMaybeDue && bufSec < kGuardMaxSkipSec) {
+            // Throughput guard: passes are slower than real time right now. Tentative-only passes would
+            // just add to the backlog; wait until a commit can actually shrink the buffer.
+            if (n >= lastSkipMark + size_t(kRate) * 6 / 10 || n < lastSkipMark) {
+                ++skipped;
+                lastSkipMark = n;
+            }
+            continue;
+        }
+        lastSkipMark = 0;
+        if (schedOn && modelOk && !slowLogged && cost.Predict(kMinCommitSec) > kLatencyTarget) {
+            slowLogged = true;
+            LogF("sched: SLOW - predicted %.1f s per pass even on a %.0f s buffer (fit a=%.2f b=%.3f), target %.1f s%s\n",
+                 cost.Predict(kMinCommitSec), kMinCommitSec, cost.Intercept(), cost.Slope(), kLatencyTarget,
+                 opts.fast ? "" : "; Fast mode is OFF: pass cost is flat, turn Fast mode on to get bounded latency");
+        }
+
         // ---- run whisper on the pending buffer
         whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         wp.n_threads = DefaultThreads();
@@ -560,6 +664,11 @@ void Transcriber::Worker() {
         // the bad stretches, the backlog trips the lag guard and whole utterances are dropped
         // (seen in testing). Degenerate loops are cut by textfilter::CollapseCharLoops instead.
         wp.temperature_inc = 0.0f;
+        // Bound decode time: a character loop ("darzłłłł…" on music or noise) would otherwise run to
+        // whisper's ~220-token limit, tens of seconds on a slow machine, for one pass. max_tokens
+        // limits the tokens of one decoding window (timestamps included); real speech is ~3-9 tokens/s.
+        const int tokenCap = int(15.0 * double(n) / kRate) + 16;
+        wp.max_tokens = tokenCap;
         const bool multi = whisper_is_multilingual(ctx) != 0;
         wp.translate = multi && opts.translate;
         // "auto" makes whisper.cpp run a separate language-detection encoder pass on every
@@ -615,6 +724,18 @@ void Transcriber::Worker() {
             if (runGen != clearGen_) continue;
         }
         if (abort_) continue;
+        if (rc == 0) {
+            ++passes;
+            cost.Add(double(nRun) / kRate, lastStepSec);
+            if (lastStepSec > 2.0 * kLatencyTarget) behind = true;
+            else if (lastStepSec <= kLatencyTarget) behind = false;
+            const uint64_t frontPos = absEnd - n;
+            const double dispLag = std::chrono::duration<double>(Clock::now() - arrivalOf(frontPos + nRun)).count();
+            LogF("lag: display %.2f s (pass end vs capture of its last sample)\n", dispLag);
+            if (passes % 10 == 0 && cost.Valid())
+                LogF("sched: passes %u, skipped %u, commits %u, fit a=%.2f b=%.3f s/s, predicted %.2f s at 3 s / %.2f s at 8 s\n",
+                     passes, skipped, commits, cost.Intercept(), cost.Slope(), cost.Predict(3), cost.Predict(8));
+        }
         if (rc != 0) {
             // A persistent error (allocation failure, GPU device loss) used to retry every 50 ms forever
             // behind frozen captions. Show it, back off, and after 3 in a row drop the stuck utterance.
@@ -640,6 +761,13 @@ void Transcriber::Worker() {
         failStreak = 0;
 
         const int nseg = whisper_full_n_segments(ctx);
+        {
+            int totalTok = 0;
+            for (int i = 0; i < nseg; ++i) totalTok += whisper_full_n_tokens(ctx, i);
+            if (totalTok >= tokenCap - 2)
+                LogF("sched: TOKEN CAP hit (%d tokens, cap %d for a %.1f s buffer): probable decode loop, pass cut short\n",
+                     totalTok, tokenCap, double(n) / kRate);
+        }
         std::vector<std::string> texts(nseg);
         std::vector<int64_t> starts(nseg);
         for (int i = 0; i < nseg; ++i) {
@@ -676,8 +804,23 @@ void Transcriber::Worker() {
         }
 
         lastRunSize = n;
+        // Wall-clock latency of a commit: now minus the capture time of the last committed sample.
+        auto logCommit = [&](const char* kind, size_t endInPending, const std::string& text) {
+            ++commits;
+            const uint64_t endPos = absEnd - n + endInPending;
+            const double lat = std::chrono::duration<double>(Clock::now() - arrivalOf(endPos)).count();
+            LogF("commit: %s, span ends at audio %.2f s, commit latency %.2f s, buffer was %.2f s, %zu chars, skipped passes %u\n",
+                 kind, double(endPos) / kRate, lat, double(n) / kRate, text.size(), skipped);
+        };
+        // Partial commit (all but the last segment): at 8 s as always, or earlier when the next pass
+        // would exceed the latency target (cost grows with the buffer in Fast mode).
+        const bool partialCandidate = !(silenceEnd || n >= size_t(kRate) * 25) && nseg >= 2 && starts[nseg - 1] > 0;
+        const bool partialClassic = partialCandidate && n >= size_t(kRate * kMaxPartialSec);
+        const bool partialAdaptive = partialCandidate && adaptiveDue && starts[nseg - 1] >= 100;  // cut >= 1 s in
         if (silenceEnd || n >= size_t(kRate) * 25) {
-            commitText(join(0, nseg));
+            const std::string all = join(0, nseg);
+            logCommit(silenceEnd ? "silence" : "hard 25 s", nRun, all);
+            commitText(all);
             pending.clear();
             lastRunSize = 0;
             pendingBreak = silenceEnd;
@@ -686,9 +829,11 @@ void Transcriber::Worker() {
             candidateLang.clear();
             std::lock_guard<std::mutex> lk(m_);
             tentative_.clear();
-        } else if (n >= size_t(kRate) * 8 && nseg >= 2 && starts[nseg - 1] > 0) {
-            commitText(join(0, nseg - 1));
+        } else if (partialClassic || partialAdaptive) {
+            const std::string head = join(0, nseg - 1);
             size_t cut = std::min(n, size_t(starts[nseg - 1]) * (kRate / 100));
+            logCommit(partialClassic ? "partial 8 s" : "partial adaptive", cut, head);
+            commitText(head);
             pending.erase(pending.begin(), pending.begin() + cut);
             lastRunSize = pending.size();
             std::lock_guard<std::mutex> lk(m_);
@@ -704,6 +849,10 @@ void Transcriber::Worker() {
                      (opts.translate && multi) ? L"→en" : L"", lastStepSec, double(pending.size()) / kRate,
                      backendLabel.c_str());
             status_ = buf;
+            if (kLatencyTarget > 0 && cost.Valid() && cost.Predict(kMinCommitSec) > kLatencyTarget) {
+                swprintf(buf, 200, L" · slow: %.1f s/pass%ls", cost.Predict(kMinCommitSec), opts.fast ? L"" : L" (Fast off)");
+                status_ += buf;
+            }
             if (!loadError.empty() && std::chrono::steady_clock::now() < loadErrorUntil) status_ = loadError + L" · " + status_;
             if (std::chrono::steady_clock::now() < lagWarnUntil) {
                 swprintf(buf, 200, L"!! TOO SLOW: skipped %.0f s of audio — use a smaller model or Fast mode · ", droppedSec);

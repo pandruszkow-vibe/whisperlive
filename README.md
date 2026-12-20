@@ -165,6 +165,7 @@ Incoming audio (16 kHz mono) accumulates in a pending buffer. Roughly every 0.6 
 - speech is followed by at least 0.8 s of silence: everything is committed and the buffer is cleared (the final pass sees only about 0.2 s of that trailing silence, see below);
 - the buffer exceeds 8 s and holds at least 2 segments: all but the last segment are committed (partial commit);
 - the buffer exceeds 25 s (Whisper's window is 30 s): everything is committed.
+- (slow hardware) the next pass is predicted to take longer than the 2.5 s latency target, the buffer holds at least 3 s and at least 2 segments, and the cut would be at least 1 s into the buffer: all but the last segment are committed, earlier than 8 s (adaptive partial commit, below).
 
 Extra rules, all in `src/transcriber.cpp`:
 
@@ -180,6 +181,15 @@ Filters (`src/textfilter.h`, applied in `src/transcriber.cpp`):
 
 - Hallucination filter: a segment whose whole text (lower-cased, edge punctuation stripped) equals a stock phrase from a built-in list ("thank you", "thanks for watching", "please subscribe", "bye", "you", Amara.org subtitle credits, and some Polish, German, French, Russian, Spanish and Japanese equivalents) is dropped only if the audio under that segment is quiet (RMS under 1.5 x the voice threshold) or its no-speech probability is above 0.3. The same words spoken loudly are kept.
 - Repetition collapse: if a segment is one phrase of 1-4 words repeated 4 or more times back to back, it is replaced by one copy.
+
+Decode scheduling on slow hardware (`src/transcriber.cpp`, `CostModel`):
+
+- Every successful pass feeds an exponentially weighted least-squares fit `pass_time ~ a + b * fed_seconds`, reset when a model is loaded or Fast mode is toggled. In Fast mode the cost is roughly proportional to the buffer (measured on a Vega 8 iGPU with medium Q5_0: about 0.9 s + 0.24 s per second of buffer); with Fast off it is flat (about 5-6 s) because the full 30 s window is always encoded.
+- Adaptive commit: once the fit is valid (4 passes) and the slope is at least 0.05 s/s, the buffer is committed as soon as the predicted cost of the next pass (buffer plus the audio arriving during it) exceeds the latency target. The classic 8 s rule remains the upper bound, so fast machines behave as before. With a flat cost nothing is gained by committing early, so the adaptive rule is off.
+- Throughput guard: after a pass that took more than twice the target (or after the lag guard fired) tentative-only passes are skipped, and a pass runs only when a commit is due (silence, 8 s, or the adaptive length), until a pass completes within the target. Skipped passes are counted in the diagnostic log.
+- If the predicted cost of a 3 s buffer exceeds the target, the status line appends `slow: X s/pass` (with `(Fast off)` when Fast mode is off), and the log says why.
+- Decode bound: `max_tokens` is set to 15 tokens per second of buffer plus 16, so a character loop on noise or music cannot run for the full ~220 tokens; the log notes `TOKEN CAP hit`.
+- Diagnostic log lines for evaluation: `lag:` (time from capture of a pass's last sample to the end of the pass), `commit:` (commit kind, audio position of the committed span's end, wall-clock commit latency, skipped passes so far) and `sched:` (fit and counters every 10 passes). Setting the environment variable `WL_SCHED_TARGET` overrides the target in seconds; 0 turns the scheduler off.
 
 Lag guard: if more than 8 s of audio is queued because inference cannot keep up, everything but the last 2 s is dropped, the working buffer is cleared and the status line shows `!! TOO SLOW` for 30 s. Audio that arrives while a model is loading is discarded and does not count as lag.
 

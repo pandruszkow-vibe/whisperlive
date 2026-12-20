@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -58,6 +60,9 @@ private:
     std::condition_variable cv_;
     // --- guarded by m_ ---
     std::vector<float> incoming_;
+    uint64_t pushed_ = 0;  // samples ever pushed (monotonic; survives ResetAudio)
+    // (cumulative sample count after a Push, wall clock of that Push): maps audio position to capture time
+    std::deque<std::pair<uint64_t, std::chrono::steady_clock::time_point>> stamps_;
     std::wstring modelRequest_;
     bool hasModelRequest_ = false;
     bool resetRequest_ = false;
