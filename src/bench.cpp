@@ -173,6 +173,8 @@ std::wstring BaseName(const std::wstring& p) {
 int Bench(int argc, LPWSTR* argv, bool noMsgBox) {
     std::wstring wav, model, outPath, lang = L"pl";
     bool cpu = false, noFlash = false;
+    int threadsArg = 0;  // 0 = default
+    bool badThreads = false;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         bool more = i + 1 < argc;
@@ -182,6 +184,11 @@ int Bench(int argc, LPWSTR* argv, bool noMsgBox) {
         else if (a == L"--out" && more) outPath = argv[++i];
         else if (a == L"--cpu") cpu = true;
         else if (a == L"--no-flash-attn") noFlash = true;
+        else if (a == L"--threads" && more) {
+            wchar_t* end = nullptr;
+            long v = wcstol(argv[++i], &end, 10);
+            if (!end || *end || v < 1 || v > 16) badThreads = true; else threadsArg = int(v);
+        }
     }
     Out out;
     std::wstring shown;
@@ -191,8 +198,9 @@ int Bench(int argc, LPWSTR* argv, bool noMsgBox) {
         return code;
     };
 
-    if (wav.empty() || model.empty()) return finish(L"Usage: --bench <file.wav> --model <ggml.bin> [--lang pl|en] [--cpu] [--no-flash-attn] [--out <path>]");
+    if (wav.empty() || model.empty()) return finish(L"Usage: --bench <file.wav> --model <ggml.bin> [--lang pl|en] [--cpu] [--no-flash-attn] [--threads 1..16] [--out <path>]");
     if (lang != L"pl" && lang != L"en") return finish(L"--lang must be pl or en");
+    if (badThreads) return finish(L"--threads must be a number from 1 to 16");
     if (outPath.empty()) {
         wchar_t tmp[MAX_PATH + 2];
         DWORD n = GetTempPathW(MAX_PATH, tmp);
@@ -236,7 +244,7 @@ int Bench(int argc, LPWSTR* argv, bool noMsgBox) {
         return finish(L"Not a valid whisper.cpp ggml model: " + model);
     }
 
-    const int threads = DefaultThreads();
+    const int threads = threadsArg > 0 ? threadsArg : DefaultThreads();
     const std::string lng = Narrow(lang);
     SYSTEMTIME st;
     GetLocalTime(&st);

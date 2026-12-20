@@ -225,10 +225,12 @@ The old `TransparentBg` value is no longer read; transparent mode is `Background
 ### Benchmark
 
 ```
-WhisperLive-vulkan.exe --bench clip.wav --model ggml-medium-q5_0.bin [--lang pl|en] [--cpu] [--no-flash-attn] [--out <path>]
+WhisperLive-vulkan.exe --bench clip.wav --model ggml-medium-q5_0.bin [--lang pl|en] [--cpu] [--no-flash-attn] [--threads N] [--out <path>]
 ```
 
 Headless: no window, no tray icon, no registry access. The WAV must be 16 kHz, mono, 16-bit PCM (anything else is rejected with a message). The benchmark creates its own whisper context (`--cpu` turns GPU use off, `--no-flash-attn` turns flash attention off; both are on by default) and runs `whisper_full` with the same parameters as the live app (greedy, language fixed to `--lang`, default `pl`). After one warm-up pass on 2 s (reported separately: first-use Vulkan pipeline compile) it times 3 repetitions for each buffer length of 2, 4, 6, 8, 12, 16 and 24 s (the first seconds of the WAV; lengths beyond the WAV are dropped) with Fast mode on and off. The text table has min/median/max seconds, tokens decoded, and encode/decode milliseconds from `whisper_get_timings` (per-call averages: per encoder run and per decoder token step). A header records model, device list, flash attention, threads and system info. Rows are flushed as they finish. Output goes to `--out` (default `%TEMP%\WhisperLive-bench.txt`); a message box then shows the path (or the error) and the exit code is 0 or 1. `--bench-no-msgbox` suppresses the message box (test hook).
+
+`--threads N` (1 to 16) sets the CPU thread count; the default is the live app's value (logical cores minus one, clamped to 1..8). It is for checking whether CPU threads spinning during GPU work take power from an iGPU in a shared power budget. `tools/run-bench.bat` runs the whole series on a PC (GPU with flash attention at 7, 4 and 2 threads, GPU without flash attention, and one CPU-only run) for every `ggml-medium*.bin` / `ggml-large*.bin` next to it, writing `bench-<model>-<variant>.txt`.
 
 ## Building
 
