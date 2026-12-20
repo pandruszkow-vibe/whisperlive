@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "bench.h"
 #include "capture.h"
 #include "dialogs.h"
 #include "icon.h"
@@ -1190,6 +1191,10 @@ RECT DefaultRect() {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    {   // --bench: headless benchmark, before any UI, settings or registry access
+        int benchCode = 0;
+        if (RunBenchIfRequested(&benchCode)) return benchCode;
+    }
     g.inst = inst;
     InitializeCriticalSection(&g.capLock);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

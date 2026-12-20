@@ -220,6 +220,15 @@ The old `TransparentBg` value is no longer read; transparent mode is `Background
 | `--no-prompt` | Force "Use previous text as context" off for this run (testing aid). |
 | `--test-exit-after <sec>` | Testing aid: exit after this many seconds. |
 | `--test-out <file>` | Testing aid: on exit write the full transcript to this UTF-8 file. |
+| `--bench <file.wav>` | Benchmark mode, see below. |
+
+### Benchmark
+
+```
+WhisperLive-vulkan.exe --bench clip.wav --model ggml-medium-q5_0.bin [--lang pl|en] [--cpu] [--no-flash-attn] [--out <path>]
+```
+
+Headless: no window, no tray icon, no registry access. The WAV must be 16 kHz, mono, 16-bit PCM (anything else is rejected with a message). The benchmark creates its own whisper context (`--cpu` turns GPU use off, `--no-flash-attn` turns flash attention off; both are on by default) and runs `whisper_full` with the same parameters as the live app (greedy, language fixed to `--lang`, default `pl`). After one warm-up pass on 2 s (reported separately: first-use Vulkan pipeline compile) it times 3 repetitions for each buffer length of 2, 4, 6, 8, 12, 16 and 24 s (the first seconds of the WAV; lengths beyond the WAV are dropped) with Fast mode on and off. The text table has min/median/max seconds, tokens decoded, and encode/decode milliseconds from `whisper_get_timings` (per-call averages: per encoder run and per decoder token step). A header records model, device list, flash attention, threads and system info. Rows are flushed as they finish. Output goes to `--out` (default `%TEMP%\WhisperLive-bench.txt`); a message box then shows the path (or the error) and the exit code is 0 or 1. `--bench-no-msgbox` suppresses the message box (test hook).
 
 ## Building
 

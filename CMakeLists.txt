@@ -94,6 +94,7 @@ endif()
 
 add_executable(WhisperLive WIN32
   src/main.cpp
+  src/bench.cpp
   src/dialogs.cpp
   src/icon.cpp
   src/capture.cpp
