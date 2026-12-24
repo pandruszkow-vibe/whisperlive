@@ -312,4 +312,109 @@ inline DedupeState DedupeSegments(std::vector<std::string>& texts, DedupeState s
     return st;
 }
 
+// ---- Joining chunks: each committed chunk is a separate whisper pass, which capitalises its first word
+// and ends its last with a full stop even when the cut falls mid-sentence.
+
+// True if `s` is empty or ends a sentence: . ! ? … or newline, ignoring trailing blanks and closing quotes/brackets.
+inline bool EndsSentence(const std::string& s) {
+    size_t e = s.size();
+    auto ends = [&](const char* lit) {
+        const size_t n = std::char_traits<char>::length(lit);
+        return e >= n && s.compare(e - n, n, lit) == 0;
+    };
+    for (;;) {
+        if (ends(" ") || ends("\t") || ends("\r") || ends("\"") || ends("'") || ends(")") || ends("]")) e -= 1;
+        else if (ends("\xC2\xBB")) e -= 2;                                  // »
+        else if (ends("\xE2\x80\x9D") || ends("\xE2\x80\x99")) e -= 3;      // ” ’
+        else break;
+    }
+    return e == 0 || ends("\n") || ends(".") || ends("!") || ends("?") || ends("\xE2\x80\xA6");
+}
+
+// Byte position of the first non-punctuation character, or s.size().
+inline size_t FirstLetterPos(const std::string& s) {
+    size_t i = 0, len = 0;
+    while (i < s.size() && (IsEdgePunct(s, i, len) || s.compare(i, 3, "\xE2\x80\x9E") == 0))  // „
+        i += s.compare(i, 3, "\xE2\x80\x9E") == 0 ? 3 : len;
+    return i;
+}
+
+inline size_t CharBytes(const std::string& s, size_t i) {
+    size_t n = 1;
+    while (i + n < s.size() && (static_cast<unsigned char>(s[i + n]) & 0xC0) == 0x80) ++n;
+    return n;
+}
+
+inline bool IsUpperAt(const std::string& s, size_t i) {
+    if (i >= s.size()) return false;
+    const std::string ch = s.substr(i, CharBytes(s, i));
+    return Lower(ch) != ch;
+}
+
+// True if the first letter of `s` is a lower-case letter (ASCII, or Polish / Latin-1).
+inline bool StartsLower(const std::string& s) {
+    const size_t i = FirstLetterPos(s);
+    if (i >= s.size()) return false;
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) return c >= 'a' && c <= 'z';
+    const unsigned char d = i + 1 < s.size() ? static_cast<unsigned char>(s[i + 1]) : 0;
+    if (c == 0xC3) return d >= 0xA0 && d != 0xB7;
+    if (c == 0xC4) return d == 0x85 || d == 0x87 || d == 0x99;                            // ą ć ę
+    if (c == 0xC5) return d == 0x82 || d == 0x84 || d == 0x9B || d == 0xBA || d == 0xBC;  // ł ń ś ź ż
+    return false;
+}
+
+// Common words that are safe to lower-case mid-sentence. Anything not listed (names, places, "Bóg", "Pan")
+// keeps the capital whisper gave it. Matched on the lower-cased word.
+inline bool IsCommonWord(const std::string& lower, bool english) {
+    static const std::string pl =
+        " i a ale lecz że iż żeby aby by bo gdyż ponieważ więc zatem dlatego jednak natomiast oraz czy albo lub ani"
+        " jeśli jeżeli gdy kiedy jak jaka jaki jakie gdzie skąd dokąd choć chociaż zanim dopóki aż niż"
+        " który która które którego której któremu którym którą których którymi"
+        " w we z ze do na od po o u dla przez przy przed pod nad za bez między obok wobec według mimo ku wraz"
+        " to ten ta te tego tej temu tym tę tych tymi tak taki taka takie tam tu tutaj stąd wtedy teraz potem"
+        " ja ty on ona ono my wy oni one mnie mi cię ciebie ci go mu jego jej je ją nim nią nas nam was wam"
+        " ich im nich nimi się sobie siebie co czego czemu czym kto kogo mój moja moje twój twoja twoje swój"
+        " swoją swoje swojej nasz nasza nasze naszego naszej wasz wasza nic nikt wszystko wszyscy wszystkich"
+        " każdy każda każde"
+        " nie też także również właśnie ponadto czyli już jeszcze tylko nawet bardzo zawsze nigdy często"
+        " przecież no więcej razem znowu znów zaś niech oto całkiem prawie dopiero"
+        " jest są był była było byli były będzie będą będę będziemy jestem jesteś jesteśmy jesteście być"
+        " ma mają mamy może możemy można trzeba musi musimy chce mówi powiedział zostać został została"
+        " zostało zostali zostały abyście abyśmy żebyście żebyśmy ";
+    static const std::string en =
+        " and or but so because that which who whom whose when where while if then than as to of in on at"
+        " by for from with without about into over under the a an this these those it its he she they we you"
+        " his her their our your my is are was were be been will would can could should may might must has"
+        " have had do does did not no also just even only very still already there here what how ";
+    if (lower.empty()) return false;
+    return (english ? en : pl).find(" " + lower + " ") != std::string::npos;
+}
+
+// `chunk` as it should follow `prev`: if `prev` stops mid-sentence and the first word is a common one
+// (IsCommonWord), its first letter is lower-cased. Acronyms (second letter capital too) stay.
+inline std::string ContinueCase(const std::string& prev, std::string chunk, bool english) {
+    if (EndsSentence(prev)) return chunk;
+    const size_t i = FirstLetterPos(chunk);
+    if (!IsUpperAt(chunk, i)) return chunk;
+    const size_t n = CharBytes(chunk, i);
+    if (IsUpperAt(chunk, i + n)) return chunk;
+    size_t e = i;  // end of the word: blank or punctuation
+    while (e < chunk.size() && std::string(" \t\r\n.,!?;:\")").find(chunk[e]) == std::string::npos) ++e;
+    if (!IsCommonWord(Lower(chunk.substr(i, e - i)), english)) return chunk;
+    chunk.replace(i, n, Lower(chunk.substr(i, n)));
+    return chunk;
+}
+
+// Removes one final "." (not "..." and not the dot of "itd.", "itp.", "m.in.", "e.g.").
+inline std::string StripFinalStop(std::string s) {
+    size_t e = s.find_last_not_of(" \t\r\n");
+    if (e == std::string::npos || e == 0 || s[e] != '.' || s[e - 1] == '.') return s;
+    const size_t sp = s.find_last_of(" \t\r\n", e);
+    const std::string word = s.substr(sp == std::string::npos ? 0 : sp + 1, e - (sp == std::string::npos ? 0 : sp + 1));
+    if (word.find('.') != std::string::npos || word == "itd" || word == "itp") return s;
+    s.erase(e, 1);
+    return s;
+}
+
 }  // namespace textfilter

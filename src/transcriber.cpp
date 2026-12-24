@@ -10,6 +10,9 @@
 //     is >= 3 s with >= 2 segments -> commit all but the last segment, earlier than 8 s
 //   * the buffer is a single segment (no partial cut possible) and exceeds 10 s (6 s when the
 //     adaptive rule is due) -> commit everything
+// While the buffer ends in 0.3-0.8 s of quiet no new pass starts: it would delay the silence commit.
+// A chunk following unfinished text starts in lower case, and a forced cut drops a stray final "."
+// (textfilter::ContinueCase / StripFinalStop).
 // Repeats of a decode loop (one segment per repeat) are dropped by textfilter::DedupeSegments, within a
 // pass and against the end of the committed text.
 // Pass cost is fitted online (CostModel); see README "How live text is committed".
@@ -372,9 +375,9 @@ void Transcriber::Worker() {
         return it == stamps_.end() ? Clock::now() : it->second;
     };
 
-    auto commitText = [&](const std::string& text) {
+    auto commitText = [&](const std::string& text, bool english = false) {
         std::lock_guard<std::mutex> lk(m_);
-        std::string t = text;
+        std::string t = textfilter::ContinueCase(committed_, text, english);
         if (committed_.empty() || committed_.back() == '\n') t = LTrim(t);
         else if (!t.empty() && t.front() != ' ' && t.front() != '\n') t = " " + t;
         committed_ += t;
@@ -627,6 +630,9 @@ void Transcriber::Worker() {
         if (!silenceEnd && n < lastRunSize + size_t(kRate) * 6 / 10 && n >= lastRunSize) {
             continue;  // wait for ~0.6 s of new audio
         }
+        // The last 0.3 s are quiet: a silence commit is probably < 0.5 s away. A pass started now would
+        // still be running then and delay that commit by its whole duration (seconds on slow hardware).
+        if (!silenceEnd && trailingQuiet >= 3 && n < size_t(kRate) * 25) continue;
 
         if (std::chrono::steady_clock::now() < retryAfter) continue;  // backing off after an inference error
 
@@ -676,8 +682,9 @@ void Transcriber::Worker() {
         wp.temperature_inc = 0.0f;
         // Bound decode time: a character loop ("darzłłłł…" on music or noise) would otherwise run to
         // whisper's ~220-token limit, tens of seconds on a slow machine, for one pass. max_tokens
-        // limits the tokens of one decoding window (timestamps included); real speech is ~3-9 tokens/s.
-        const int tokenCap = int(15.0 * double(n) / kRate) + 16;
+        // limits the tokens of one decoding window (timestamps included); real speech is ~3-9 tokens/s
+        // on average but short passes can exceed that (122 tokens on 7.0 s with the former 15/s).
+        const int tokenCap = int(20.0 * double(n) / kRate) + 16;
         wp.max_tokens = tokenCap;
         const bool multi = whisper_is_multilingual(ctx) != 0;
         wp.translate = multi && opts.translate;
@@ -835,6 +842,7 @@ void Transcriber::Worker() {
         };
         const char* lang = runLang.c_str();
         langShown = runLang;
+        const bool englishOut = runLang == "en" || (multi && opts.translate);
         // Lock the language only when two consecutive detections (the later on >= 3 s of audio)
         // agree: small models often misdetect the first second or two (Polish heard as German).
         if (autoLang && stickyLang.empty() && langVoted) {
@@ -859,9 +867,11 @@ void Transcriber::Worker() {
         const bool singleCommit = !(silenceEnd || n >= size_t(kRate) * 25) && !partialClassic && !partialAdaptive && nseg >= 1 &&
                                   (n >= size_t(kRate * kMaxSingleSegSec) || (adaptiveDue && n >= size_t(kRate * kAdaptiveSingleSegSec)));
         if (silenceEnd || n >= size_t(kRate) * 25) {
-            const std::string all = join(0, nseg);
+            std::string all = join(0, nseg);
+            // hard cut while still speaking: the final "." is whisper closing its input, not the sentence
+            if (!silenceEnd && trailingQuiet < 3) all = textfilter::StripFinalStop(all);
             logCommit(silenceEnd ? "silence" : "hard 25 s", nRun, all);
-            commitText(all);
+            commitText(all, englishOut);
             // a real pause starts a fresh sentence: only loops (hard cut) carry the repeat state over
             dd = silenceEnd || ddTrail.empty() ? textfilter::DedupeState{} : ddTrail.back();
             pending.clear();
@@ -876,9 +886,10 @@ void Transcriber::Worker() {
             // One long segment (or none cut-able): no partial cut exists, so commit the whole buffer. A
             // word at the very end may be cut; the alternative (token timestamps + max_len/split_on_word)
             // costs extra decode time and still needs the same fallback.
-            const std::string all = join(0, nseg);
+            std::string all = join(0, nseg);
+            if (trailingQuiet < 3) all = textfilter::StripFinalStop(all);  // as for the hard cut
             logCommit("single segment", n, all);
-            commitText(all);
+            commitText(all, englishOut);
             if (!ddTrail.empty()) dd = ddTrail.back();
             pending.clear();
             lastRunSize = 0;
@@ -887,18 +898,20 @@ void Transcriber::Worker() {
             std::lock_guard<std::mutex> lk(m_);
             tentative_.clear();
         } else if (partialClassic || partialAdaptive) {
-            const std::string head = join(0, nseg - 1);
+            std::string head = join(0, nseg - 1);
+            // Here whisper saw what follows the cut: its "." is stray only if the next segment goes on in lower case.
+            if (textfilter::StartsLower(texts[nseg - 1])) head = textfilter::StripFinalStop(head);
             size_t cut = std::min(n, size_t(starts[nseg - 1]) * (kRate / 100));
             logCommit(partialClassic ? "partial 8 s" : "partial adaptive", cut, head);
-            commitText(head);
+            commitText(head, englishOut);
             if (nseg >= 2 && size_t(nseg - 2) < ddTrail.size()) dd = ddTrail[nseg - 2];
             pending.erase(pending.begin(), pending.begin() + cut);
             lastRunSize = pending.size();
             std::lock_guard<std::mutex> lk(m_);
-            tentative_ = LTrim(texts[nseg - 1]);
+            tentative_ = textfilter::ContinueCase(committed_, LTrim(texts[nseg - 1]), englishOut);
         } else {
             std::lock_guard<std::mutex> lk(m_);
-            tentative_ = LTrim(join(0, nseg));
+            tentative_ = textfilter::ContinueCase(committed_, LTrim(join(0, nseg)), englishOut);
         }
         {
             wchar_t buf[200];
