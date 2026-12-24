@@ -30,6 +30,7 @@ constexpr UINT WM_APP_TESTDLG = WM_APP + 5;  // test hook: open a settings dialo
 constexpr UINT_PTR kTimerLevel = 1;
 constexpr UINT_PTR kTimerTestExit = 2;
 constexpr UINT_PTR kTimerDevice = 3;  // follows the system default mic / retries a lost device
+constexpr UINT_PTR kTimerTopmost = 4;  // keeps the captions above a full-screen projector app
 
 enum : UINT {
     ID_LOAD_MODEL = 100,
@@ -49,6 +50,8 @@ enum : UINT {
     ID_DISPLAY_DLG,
     ID_PREFILL_DLG,
     ID_OPEN_LOG,
+    ID_PLACE_DLG,
+    ID_LOCK,
     ID_CHAN_MIX = 500,
     ID_CHAN_BASE = 501,  // 501..564 = channel 1..64 (Dante Virtual Soundcard goes to 64)
     ID_BG_BASE = 190,    // 190..193 backgrounds
@@ -103,6 +106,7 @@ struct Settings {
     int maxLines = 0;            // 0 = fill window; else roll-up captions with N lines
     int channel = -1;            // input channel of the device, -1 = mix all
     bool visible = true;
+    bool locked = false;         // no drag/resize, mouse clicks pass through to the app below
     bool hasRect = false;
     RECT rect{};
 };
@@ -172,6 +176,7 @@ Settings LoadSettings() {
     s.prefillPl = RegStr(k, L"PrefillPl", L"");
     s.opacity = std::clamp<int>(int(RegDword(k, L"Opacity", 90)), 30, 100);
     s.visible = RegDword(k, L"Visible", 1) != 0;
+    s.locked = RegDword(k, L"Locked", 0) != 0;
     s.background = std::clamp<int>(int(RegDword(k, L"Background", BG_DARK)), 0, BG_COUNT - 1);
     s.cleanOutput = RegDword(k, L"CleanOutput", 0) != 0;
     s.hideTentative = RegDword(k, L"HideTentative", 0) != 0;
@@ -220,6 +225,7 @@ void SaveSettings(const Settings& s) {
     RegPutStr(k, L"PrefillPl", s.prefillPl);
     RegPutDword(k, L"Opacity", DWORD(s.opacity));
     RegPutDword(k, L"Visible", s.visible);
+    RegPutDword(k, L"Locked", s.locked);
     RegPutDword(k, L"Background", DWORD(s.background));
     RegPutDword(k, L"CleanOutput", s.cleanOutput);
     RegPutDword(k, L"HideTentative", s.hideTentative);
@@ -256,7 +262,10 @@ struct App {
     UINT dpi = 96;
     float levelShown = 0;
     bool revealed = false;    // transparent mode: background shown while the mouse is over the window
-    bool inSizeMove = false;
+    int dragHit = 0;          // HT* code while the user is dragging / resizing, else 0
+    POINT dragFrom{};
+    RECT dragRect{};
+    bool menuOpen = false;    // our popup menu is being tracked
     int modalDepth = 0;       // >0 while a settings or file dialog runs its own message loop
 
     // test hooks
@@ -514,6 +523,107 @@ void SetVisible(bool v) {
     SaveSettings(g.cfg);
 }
 
+// A full-screen (possibly topmost) projector app can end up above us: put the captions back on top of
+// the topmost band, without activating. Not while our own menu or dialog is up (it would be buried).
+void KeepOnTop() {
+    if (g.modalDepth || g.menuOpen || g.dragHit || !IsWindowVisible(g.hwnd)) return;
+    SetWindowPos(g.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+// WS_EX_TRANSPARENT on a layered window sends mouse input to whatever is underneath.
+void ApplyLock() {
+    LONG_PTR ex = GetWindowLongPtrW(g.hwnd, GWL_EXSTYLE);
+    ex = g.cfg.locked ? (ex | WS_EX_TRANSPARENT) : (ex & ~LONG_PTR(WS_EX_TRANSPARENT));
+    SetWindowLongPtrW(g.hwnd, GWL_EXSTYLE, ex);
+}
+
+struct Screens {
+    std::vector<RECT> rects;
+    std::vector<HMONITOR> handles;
+    std::vector<std::wstring> names;
+};
+BOOL CALLBACK AddScreen(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
+    auto* s = reinterpret_cast<Screens*>(lp);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) {
+        const RECT& r = mi.rcMonitor;
+        std::wstring n = L"Screen " + std::to_wstring(s->rects.size() + 1) + L": " + std::to_wstring(r.right - r.left) +
+                         L" × " + std::to_wstring(r.bottom - r.top) + L" at " + std::to_wstring(r.left) + L", " +
+                         std::to_wstring(r.top) + ((mi.dwFlags & MONITORINFOF_PRIMARY) ? L" (primary)" : L"");
+        s->rects.push_back(r);
+        s->handles.push_back(mon);
+        s->names.push_back(n);
+    }
+    return TRUE;
+}
+
+// Describes the current window rectangle in the dialog's terms (nothing extra is stored).
+Placement CurrentPlacement(const Screens& s) {
+    Placement p;
+    RECT r;
+    GetWindowRect(g.hwnd, &r);
+    HMONITOR mon = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
+    for (size_t i = 0; i < s.handles.size(); ++i)
+        if (s.handles[i] == mon) p.screen = int(i);
+    if (s.rects.empty()) return p;
+    const RECT m = s.rects[size_t(p.screen)];
+    const int mw = m.right - m.left, mh = m.bottom - m.top, w = r.right - r.left;
+    p.widthPct = std::clamp(MulDiv(w, 100, mw), 1, 100);
+    p.height = r.bottom - r.top;
+    p.x = r.left - m.left;
+    p.y = r.top - m.top;
+    const int above = r.top - m.top, below = m.bottom - r.bottom;
+    const bool centred = std::abs((r.left - m.left) - (m.right - r.right)) <= 2;
+    p.dock = DOCK_CUSTOM;
+    p.margin = std::max(0, below);
+    if (centred && below >= 0 && below <= above && below <= mh / 4) p.dock = DOCK_BOTTOM;
+    else if (centred && above >= 0 && above <= mh / 4) {
+        p.dock = DOCK_TOP;
+        p.margin = above;
+    }
+    return p;
+}
+
+// Relative to the whole screen (not the work area): a full-screen projector app covers the taskbar.
+void ApplyPlacement(const Screens& s, const Placement& p) {
+    if (p.screen < 0 || p.screen >= int(s.rects.size())) return;
+    const RECT m = s.rects[size_t(p.screen)];
+    const int mw = m.right - m.left, mh = m.bottom - m.top;
+    const int w = std::clamp(MulDiv(mw, p.widthPct, 100), std::min(Scale(220), mw), mw);
+    const int h = std::clamp(p.heightPct ? MulDiv(mh, p.height, 100) : p.height, std::min(Scale(80), mh), mh);
+    int x = m.left + (mw - w) / 2;
+    int y = m.bottom - h - p.margin;
+    if (p.dock == DOCK_TOP) y = m.top + p.margin;
+    if (p.dock == DOCK_CUSTOM) {
+        x = m.left + p.x;
+        y = m.top + p.y;
+    }
+    // Never leave the chosen screen (an off-screen window could not be dragged back).
+    x = std::clamp<int>(x, m.left, m.right - w);
+    y = std::clamp<int>(y, m.top, m.bottom - h);
+    // Twice: moving to a screen with another DPI makes WM_DPICHANGED rescale the first request.
+    for (int i = 0; i < 2; ++i) SetWindowPos(g.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+void PlacementDialog() {
+    ModalScope modal;
+    Screens s;
+    EnumDisplayMonitors(nullptr, nullptr, AddScreen, reinterpret_cast<LPARAM>(&s));
+    if (s.rects.empty()) return;
+    RECT before;
+    GetWindowRect(g.hwnd, &before);
+    Placement p = CurrentPlacement(s);
+    auto apply = [&s](const Placement& q) { ApplyPlacement(s, q); };
+    if (EditPlacementDialog(g.hwnd, g.dpi, s.names, p, apply)) {
+        SaveWindowRect();
+    } else if (IsWindow(g.hwnd)) {
+        for (int i = 0; i < 2; ++i)
+            SetWindowPos(g.hwnd, HWND_TOPMOST, before.left, before.top, before.right - before.left,
+                         before.bottom - before.top, SWP_NOACTIVATE);
+    }
+}
+
 // Full monitor width (work area), tall enough for the line limit (or 3 lines), at the bottom.
 void SnapToBottom() {
     HMONITOR mon = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
@@ -628,22 +738,34 @@ void ShowMenu(POINT pt) {
     AppendMenuW(disp, MF_STRING, ID_DISPLAY_DLG, L"Font, colours, outline, alignment…");
     AppendMenuW(disp, MF_STRING, ID_FONT_BIGGER, L"Larger text\tCtrl+Wheel");
     AppendMenuW(disp, MF_STRING, ID_FONT_SMALLER, L"Smaller text");
+    AppendMenuW(disp, MF_STRING, ID_PLACE_DLG, L"Position and size…");
     AppendMenuW(disp, MF_STRING, ID_SNAP_BOTTOM, L"Snap to bottom of this monitor");
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(disp), L"Display");
+    AppendMenuW(m, MF_STRING | (g.cfg.locked ? MF_CHECKED : 0), ID_LOCK,
+                g.cfg.locked ? L"Lock position (click-through; untick here to unlock)" : L"Lock position (click-through)");
     AppendMenuW(m, MF_STRING, ID_TOGGLE_WINDOW, IsWindowVisible(g.hwnd) ? L"Hide window" : L"Show window");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_COPY, L"Copy transcript\tCtrl+C");
-    AppendMenuW(m, MF_STRING, ID_SAVE, L"Save transcript…\tCtrl+S");
+    AppendMenuW(m, MF_STRING, ID_COPY, L"Copy transcript");
+    AppendMenuW(m, MF_STRING, ID_SAVE, L"Save transcript…");
     AppendMenuW(m, MF_STRING, ID_CLEAR, L"Clear transcript");
     AppendMenuW(m, MF_STRING, ID_OPEN_LOG, L"Open diagnostic log");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
+    // The menu needs us in the foreground (or it would not close on an outside click); afterwards the
+    // keyboard goes back to whoever had it, e.g. the projector app.
+    HWND prev = GetForegroundWindow();
+    g.menuOpen = true;
     SetForegroundWindow(g.hwnd);
     UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g.hwnd, nullptr);
     PostMessageW(g.hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);  // destroys submenus too
+    g.menuOpen = false;
     if (cmd) SendMessageW(g.hwnd, WM_COMMAND, cmd, 0);
+    // Only if we still hold the foreground (the user did not click elsewhere). Not after "Open
+    // diagnostic log": the editor takes the foreground itself, possibly a moment later.
+    if (cmd != ID_OPEN_LOG && prev && prev != g.hwnd && IsWindow(prev) && GetForegroundWindow() == g.hwnd)
+        SetForegroundWindow(prev);
 }
 
 void OnCommand(UINT id) {
@@ -714,6 +836,13 @@ void OnCommand(UINT id) {
             InvalidateRect(g.hwnd, nullptr, FALSE);
             break;
         case ID_SNAP_BOTTOM: SnapToBottom(); break;
+        case ID_PLACE_DLG: PlacementDialog(); break;
+        case ID_LOCK:
+            g.cfg.locked = !g.cfg.locked;
+            ApplyLock();
+            if (g.cfg.locked) SetRevealed(false);
+            SaveSettings(g.cfg);
+            break;
         case ID_DISPLAY_DLG: {
             ModalScope modal;
             DisplayCfg c = g.cfg.disp;
@@ -1003,7 +1132,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_PAINT: Paint(hwnd); return 0;
         case WM_ERASEBKGND: return 1;
+        // Never take the focus from the projector app (WS_EX_NOACTIVATE is set too).
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST: {
+            if (g.cfg.locked) return HTTRANSPARENT;
             POINT p{short(LOWORD(lp)), short(HIWORD(lp))};
             RECT r;
             GetWindowRect(hwnd, &r);
@@ -1020,6 +1152,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return HTCAPTION;  // drag anywhere
         }
         case WM_NCLBUTTONDBLCLK: return 0;  // no maximise on double-click
+        // Own drag / resize: the system's move loop activates the window, and does not move a
+        // non-activating window live.
+        case WM_NCLBUTTONDOWN:
+            if (!g.cfg.locked) {
+                g.dragHit = int(wp);
+                GetCursorPos(&g.dragFrom);
+                GetWindowRect(hwnd, &g.dragRect);
+                SetCapture(hwnd);
+            }
+            return 0;
+        case WM_MOUSEMOVE: {
+            if (!g.dragHit) break;
+            if (!(wp & MK_LBUTTON)) {
+                ReleaseCapture();
+                return 0;
+            }
+            POINT p;
+            GetCursorPos(&p);
+            const int dx = p.x - g.dragFrom.x, dy = p.y - g.dragFrom.y, ht = g.dragHit;
+            const LONG minW = Scale(220), minH = Scale(80);
+            RECT r = g.dragRect;
+            if (ht == HTCAPTION) OffsetRect(&r, dx, dy);
+            if (ht == HTLEFT || ht == HTTOPLEFT || ht == HTBOTTOMLEFT) r.left = std::min<LONG>(r.left + dx, r.right - minW);
+            if (ht == HTRIGHT || ht == HTTOPRIGHT || ht == HTBOTTOMRIGHT) r.right = std::max<LONG>(r.right + dx, r.left + minW);
+            if (ht == HTTOP || ht == HTTOPLEFT || ht == HTTOPRIGHT) r.top = std::min<LONG>(r.top + dy, r.bottom - minH);
+            if (ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT) r.bottom = std::max<LONG>(r.bottom + dy, r.top + minH);
+            SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_NCLBUTTONUP:
+            if (g.dragHit) ReleaseCapture();
+            return 0;
         case WM_NCRBUTTONDOWN: return 0;  // avoid DefWindowProc's system-menu handling
         case WM_NCRBUTTONUP: {
             POINT p{short(LOWORD(lp)), short(HIWORD(lp))};
@@ -1039,9 +1204,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); return 0;
-        case WM_ENTERSIZEMOVE: g.inSizeMove = true; return 0;
-        case WM_EXITSIZEMOVE: {
-            g.inSizeMove = false;
+        case WM_CAPTURECHANGED: {
+            if (!g.dragHit) return 0;
+            g.dragHit = 0;
             SaveWindowRect();
             POINT p;
             RECT r;
@@ -1058,7 +1223,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;  // fall through to DefWindowProc
         case WM_NCMOUSELEAVE:
-            if (!g.inSizeMove) SetRevealed(false);
+            if (!g.dragHit) SetRevealed(false);
             return 0;
         case WM_DISPLAYCHANGE: {
             // Projector unplugged / resolution changed: keep the window on a visible monitor.
@@ -1081,14 +1246,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEWHEEL:
-            if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)
+            // An inactive window may not see Ctrl in wParam, so also ask for the physical key.
+            if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) || (GetAsyncKeyState(VK_CONTROL) & 0x8000))
                 OnCommand(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? ID_FONT_BIGGER : ID_FONT_SMALLER);
             return 0;
-        case WM_KEYDOWN:
-            // (No Esc-to-hide: on an AV desk a stray keypress must not drop the subtitles.)
-            if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) CopyTranscript();
-            else if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) SaveTranscriptDialog();
-            return 0;
+        // No keyboard shortcuts: the window never takes the focus. (And no Esc-to-hide.)
         case WM_COMMAND: OnCommand(LOWORD(wp)); return 0;
         case WM_TIMER:
             if (wp == kTimerLevel && !g.cfg.cleanOutput) {
@@ -1128,6 +1290,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         StartCapture();
                     }
                 }
+            } else if (wp == kTimerTopmost) {
+                KeepOnTop();
             } else if (wp == kTimerTestExit) {
                 DestroyWindow(hwnd);
             }
@@ -1167,7 +1331,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LoadModelDialog();
             return 0;
         case WM_APP_TESTDLG:
-            OnCommand(wp == 1 ? ID_DISPLAY_DLG : ID_PREFILL_DLG);
+            OnCommand(wp == 1 ? ID_DISPLAY_DLG : wp == 2 ? ID_PREFILL_DLG : ID_PLACE_DLG);
             return 0;
         case WM_DESTROY:
             if (!g.testOut.empty()) WriteUtf8File(g.testOut, g.tr->FullTranscript());
@@ -1217,6 +1381,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--no-prompt") noPrompt = true;
         else if (a == L"--test-open-display") testDlg = 1;
         else if (a == L"--test-open-prefill") testDlg = 2;
+        else if (a == L"--test-open-position") testDlg = 3;
     }
     if (argv) LocalFree(argv);
 
@@ -1270,7 +1435,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RECT r = DefaultRect();
     if (g.cfg.hasRect && MostlyOnMonitor(g.cfg.rect)) r = g.cfg.rect;
 
-    g.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, wc.lpszClassName, kAppName, WS_POPUP,
+    g.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, wc.lpszClassName, kAppName, WS_POPUP,
                              r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!g.hwnd) return 1;
     g.dpi = GetDpiForWindow(g.hwnd);
@@ -1281,6 +1446,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
     RebuildFonts();
     ApplyOpacity();
+    ApplyLock();
 
     g.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g.tr = std::make_unique<Transcriber>([] { PostMessageW(g.hwnd, WM_APP_UPDATE, 0, 0); });
@@ -1297,7 +1463,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else
         PostMessageW(g.hwnd, WM_APP_FIRSTRUN, 0, 0);
     SetTimer(g.hwnd, kTimerDevice, 2000, nullptr);
-    if (testDlg) PostMessageW(g.hwnd, WM_APP_TESTDLG, testDlg == 1 ? 1 : 2, 0);
+    SetTimer(g.hwnd, kTimerTopmost, 1000, nullptr);
+    if (testDlg) PostMessageW(g.hwnd, WM_APP_TESTDLG, WPARAM(testDlg), 0);
     if (testExit > 0) SetTimer(g.hwnd, kTimerTestExit, UINT(testExit * 1000), nullptr);
 
     MSG m;

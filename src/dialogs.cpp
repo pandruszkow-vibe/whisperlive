@@ -11,6 +11,7 @@ namespace {
 enum : int {
     WLD_FONT = 1001, WLD_SIZE, WLD_BOLD, WLD_CTEXT, WLD_CDRAFT, WLD_COUTLINE, WLD_OUTW, WLD_ALIGN, WLD_GAP,
     WLD_APPLY, WLD_RESET, WLD_EN, WLD_PL,
+    WLD_SCREEN, WLD_DOCK, WLD_WIDTH, WLD_HEIGHT, WLD_HUNIT, WLD_MARGIN, WLD_X, WLD_Y,
 };
 
 HWND gActiveDlg = nullptr;
@@ -26,6 +27,10 @@ struct Dlg {
     // prefill
     std::wstring* en = nullptr;
     std::wstring* pl = nullptr;
+    // placement
+    Placement* place = nullptr;
+    const std::vector<std::wstring>* screens = nullptr;
+    const std::function<void(const Placement&)>* onPlace = nullptr;
     HFONT font = nullptr;
 };
 
@@ -83,6 +88,28 @@ void WriteDisplay(Dlg& d) {
     for (int id : {WLD_CTEXT, WLD_CDRAFT, WLD_COUTLINE}) InvalidateRect(GetDlgItem(d.hwnd, id), nullptr, TRUE);
 }
 
+int Sel(Dlg& d, int id) { return std::max<int>(0, int(SendMessageW(GetDlgItem(d.hwnd, id), CB_GETCURSEL, 0, 0))); }
+
+// Margin applies to Bottom / Top, X and Y to Custom.
+void EnablePlacement(Dlg& d) {
+    const bool custom = Sel(d, WLD_DOCK) == DOCK_CUSTOM;
+    EnableWindow(GetDlgItem(d.hwnd, WLD_MARGIN), !custom);
+    EnableWindow(GetDlgItem(d.hwnd, WLD_X), custom);
+    EnableWindow(GetDlgItem(d.hwnd, WLD_Y), custom);
+}
+
+void ReadPlacement(Dlg& d) {
+    Placement& p = *d.place;
+    p.screen = Sel(d, WLD_SCREEN);
+    p.dock = Sel(d, WLD_DOCK);
+    p.heightPct = Sel(d, WLD_HUNIT) == 1;
+    p.widthPct = GetInt(GetDlgItem(d.hwnd, WLD_WIDTH), p.widthPct, 1, 100);
+    p.height = GetInt(GetDlgItem(d.hwnd, WLD_HEIGHT), p.height, 1, p.heightPct ? 100 : 10000);
+    p.margin = GetInt(GetDlgItem(d.hwnd, WLD_MARGIN), p.margin, 0, 10000);
+    p.x = GetInt(GetDlgItem(d.hwnd, WLD_X), p.x, 0, 20000);
+    p.y = GetInt(GetDlgItem(d.hwnd, WLD_Y), p.y, 0, 20000);
+}
+
 COLORREF* ColourFor(Dlg& d, int id) {
     return id == WLD_CTEXT ? &d.work.text : id == WLD_CDRAFT ? &d.work.draft : &d.work.outline;
 }
@@ -112,6 +139,15 @@ LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             if (!d) break;
             const int id = LOWORD(wp);
+            if (d->place && id == WLD_DOCK && HIWORD(wp) == CBN_SELCHANGE) {
+                EnablePlacement(*d);
+                return 0;
+            }
+            if (id == WLD_APPLY && d->place) {
+                ReadPlacement(*d);
+                (*d->onPlace)(*d->place);
+                return 0;
+            }
             if (d->cfg && (id == WLD_CTEXT || id == WLD_CDRAFT || id == WLD_COUTLINE)) {
                 static COLORREF custom[16];
                 CHOOSECOLORW cc{sizeof(cc)};
@@ -143,6 +179,9 @@ LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ReadDisplay(*d);
                     *d->cfg = d->work;
                     (*d->onApply)(d->work);
+                } else if (d->place) {
+                    ReadPlacement(*d);
+                    (*d->onPlace)(*d->place);
                 } else {
                     *d->en = GetText(GetDlgItem(hwnd, WLD_EN));
                     *d->pl = GetText(GetDlgItem(hwnd, WLD_PL));
@@ -180,15 +219,22 @@ void RegisterOnce() {
 
 bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*build)(Dlg&)) {
     RegisterOnce();
-    // Use the owner's DPI (the caller's value stays as the fallback).
-    if (owner && IsWindow(owner)) {
-        UINT od = GetDpiForWindow(owner);
-        if (od) d.dpi = od;
-    }
     // A hidden owner (caption window hidden from the menu) would leave the dialog hidden or unreachable
     // with the owner disabled: open the dialog unowned instead and leave the owner alone.
     const bool ownerShown = owner && IsWindowVisible(owner);
     HWND dlgOwner = ownerShown ? owner : nullptr;
+    // Open on the screen with the mouse pointer (where the operator is working), not on the screen with
+    // the captions, which is normally the audience's projector.
+    POINT at{};
+    GetCursorPos(&at);
+    HMONITOR mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    d.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"WhisperLiveDlg", title, WS_CAPTION | WS_SYSMENU | WS_POPUP,
+                             mi.rcWork.left, mi.rcWork.top, 100, 100, dlgOwner, nullptr, GetModuleHandleW(nullptr), &d);
+    if (!d.hwnd) return false;
+    if (UINT wd = GetDpiForWindow(d.hwnd)) d.dpi = wd;  // the caller's value stays as the fallback
+
     NONCLIENTMETRICSW ncm{sizeof(ncm)};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
     ncm.lfMessageFont.lfHeight = -MulDiv(9, int(d.dpi), 72);
@@ -196,19 +242,10 @@ bool RunModal(Dlg& d, const wchar_t* title, int w, int h, HWND owner, void (*bui
 
     RECT r{0, 0, S(d, w), S(d, h)};
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST | WS_EX_DLGMODALFRAME);
-    HMONITOR mon = MonitorFromWindow(owner ? owner : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
     int cw = r.right - r.left, ch = r.bottom - r.top;
     int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - cw) / 2;
     int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - ch) / 2;
-    d.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"WhisperLiveDlg", title,
-                             WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, x, y, cw, ch, dlgOwner, nullptr,
-                             GetModuleHandleW(nullptr), &d);
-    if (!d.hwnd) {
-        DeleteObject(d.font);
-        return false;
-    }
+    SetWindowPos(d.hwnd, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
     build(d);
     gActiveDlg = d.hwnd;
     if (ownerShown) EnableWindow(owner, FALSE);
@@ -297,7 +334,52 @@ void BuildPrefill(Dlg& d) {
     Ctl(d, L"BUTTON", L"Cancel", WS_TABSTOP, 368, 276, 64, 26, IDCANCEL);
 }
 
+void BuildPlacement(Dlg& d) {
+    const Placement& p = *d.place;
+    auto label = [&](const wchar_t* t, int x, int y, int w) { Ctl(d, L"STATIC", t, 0, x, y, w, 18, 0); };
+    auto number = [&](int v, int x, int y, int id) {
+        Ctl(d, L"EDIT", std::to_wstring(v).c_str(), ES_NUMBER | WS_BORDER | WS_TABSTOP, x, y, 60, 22, id);
+    };
+    auto combo = [&](int x, int y, int w, int id, const std::vector<std::wstring>& items, int sel) {
+        HWND c = Ctl(d, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x, y, w, 140, id);
+        for (auto& t : items) SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
+        SendMessageW(c, CB_SETCURSEL, WPARAM(sel), 0);
+    };
+    label(L"Screen", 12, 16, 70);
+    combo(90, 12, 300, WLD_SCREEN, *d.screens, p.screen);
+    label(L"Dock", 12, 48, 70);
+    combo(90, 44, 100, WLD_DOCK, {L"Bottom", L"Top", L"Custom"}, p.dock);
+    label(L"Width (%)", 12, 80, 70);
+    number(p.widthPct, 90, 76, WLD_WIDTH);
+    label(L"Height", 12, 112, 70);
+    number(p.height, 90, 108, WLD_HEIGHT);
+    combo(160, 108, 80, WLD_HUNIT, {L"pixels", L"%"}, p.heightPct ? 1 : 0);
+    label(L"Margin (px)", 12, 144, 76);
+    number(p.margin, 90, 140, WLD_MARGIN);
+    label(L"X (px)", 12, 176, 70);
+    number(p.x, 90, 172, WLD_X);
+    label(L"Y (px)", 170, 176, 40);
+    number(p.y, 214, 172, WLD_Y);
+    Ctl(d, L"BUTTON", L"Apply", WS_TABSTOP, 176, 212, 70, 26, WLD_APPLY);
+    Ctl(d, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 256, 212, 60, 26, IDOK);
+    Ctl(d, L"BUTTON", L"Cancel", WS_TABSTOP, 326, 212, 64, 26, IDCANCEL);
+    EnablePlacement(d);
+}
+
 }  // namespace
+
+bool EditPlacementDialog(HWND owner, UINT dpi, const std::vector<std::wstring>& screens, Placement& p,
+                         const std::function<void(const Placement&)>& onApply) {
+    Dlg d;
+    d.dpi = dpi;
+    Placement work = p;
+    d.place = &work;
+    d.screens = &screens;
+    d.onPlace = &onApply;
+    if (!RunModal(d, L"Position and size", 402, 250, owner, BuildPlacement)) return false;
+    p = work;
+    return true;
+}
 
 HWND ActiveDialogWindow() { return gActiveDlg && IsWindow(gActiveDlg) ? gActiveDlg : nullptr; }
 

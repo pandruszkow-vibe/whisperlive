@@ -24,9 +24,19 @@ Target: subtitles from a speaker's audio feed onto a projector, or into vMix/OBS
    - vMix / OBS with alpha: "Transparent (text only)" colour-keys the window, but whether your capture method picks up per-pixel transparency of a layered window was not tested (see Limitations). Green or black is the safer path.
 7. Display > Lines shown: 2 (or 1..4) for roll-up captions, which show only the last N lines of text at the bottom of the window; "Fill window" shows as much as fits.
 8. Display > Final text only: hide the grey draft, so the audience never sees text being rewritten. Cost: text appears only when committed (see "How live text is committed"), i.e. later.
-9. Display > Larger text / Smaller text (or Ctrl+Wheel), then Display > Snap to bottom of this monitor: window spans the width of that monitor's work area at the bottom, tall enough for the line limit (3 lines if "Fill window"). Move the window to the output monitor first.
+9. Display > Larger text / Smaller text (or Ctrl+Wheel), then Display > Position and size… (see "Over a projector application" below) or Display > Snap to bottom of this monitor: window spans the width of that monitor's work area at the bottom, tall enough for the line limit (3 lines if "Fill window"). Move the window to the output monitor first.
 10. Display > Clean output: hides the status line and the level meter. Do this last, once the level and status look right; reverse it to diagnose. The clean feed is blank while idle once a model is loaded.
 11. Point the capture at the window: vMix "Window Capture" / OBS "Window Capture" on the WhisperLive window, or just full-screen the output monitor for a projector.
+
+### Over a projector application (VideoPsalm and similar)
+
+For a projector set up as a Windows "extend" second screen with another program full screen on it, WhisperLive acts as an add-on subtitle strip:
+
+- Stays on top: once a second the window puts itself back above other windows, including other "topmost" ones, without activating. This pauses while a WhisperLive menu or dialog is open, during a drag, and while the window is hidden. A program that keeps re-raising itself can cover the captions for up to about a second (longer while a menu or dialog of ours is open). Exclusive full-screen (Direct3D) output cannot be overlaid.
+- Never takes the keyboard from the projector application: clicking, dragging or resizing the captions does not activate them. Opening the menu has to take the focus for as long as it (and any dialog opened from it) is up; it is handed back afterwards unless you clicked somewhere else or chose "Open diagnostic log".
+- Display > Position and size…: screen (with its resolution), dock Bottom / Top (centred, with a margin in pixels from that edge) or Custom (X, Y from the screen's top-left corner), width in % of the screen, height in pixels or %. Apply previews, Cancel restores the previous place. Measurements refer to the whole screen, not the work area, and the window is kept inside the screen (minimum 220 × 80, DPI-scaled). Only the resulting rectangle is saved, so after changing the projector's resolution open the dialog and press OK again; the dialog reads its values back from the current window (height always comes back in pixels).
+- Lock position (click-through): no dragging or resizing, and mouse clicks go through to the program underneath. Remembered across restarts. Unlock from the tray icon menu (the window itself can no longer be right-clicked).
+- WhisperLive's own settings dialogs open on the screen where the mouse pointer is, so they normally stay off the projector.
 
 ### During the show
 
@@ -140,10 +150,10 @@ Tray menu (right-click the tray icon or the window):
 
 Window and keys:
 
-- Drag anywhere in the window to move it; drag the edges (7 px, DPI-scaled) or corners to resize. Position and size are remembered.
-- Ctrl + mouse wheel: font size.
+- Drag anywhere in the window to move it; drag the edges (7 px, DPI-scaled) or corners to resize (not while locked). Position and size are remembered.
+- Ctrl + mouse wheel over the window: font size. Since the window is never focused this relies on Windows' "scroll inactive windows" setting (on by default); Display > Larger / Smaller text always works.
 - There is no Esc-to-hide: a stray keypress must not drop the subtitles from a program feed.
-- Ctrl+C: copy the transcript. Ctrl+S: save it as a UTF-8 text file.
+- No keyboard shortcuts: the window never takes the keyboard focus, so the former Ctrl+C / Ctrl+S are gone. Use the menu: Copy transcript, Save transcript… (UTF-8 text file).
 - A thin bar at the top of the window shows the input level; a small status line below it shows capture state, model, language, step time and buffer length. Clean output hides both.
 
 ### Text rendering and transparent mode
@@ -220,6 +230,7 @@ Registry key `HKCU\Software\WhisperLive`, written on every change and at exit. V
 | `MaxLines` | REG_DWORD | 0 = fill window (default), 1-4 = roll-up lines. |
 | `Channel` | REG_DWORD | Input channel stored as number + 1: 0 = mix (default), 1..64 = channel 1..64. |
 | `Visible` | REG_DWORD | Window shown at start, default 1. |
+| `Locked` | REG_DWORD | 1 = position locked and click-through, default 0. |
 | `HasRect`, `Left`, `Top`, `Right`, `Bottom` | REG_DWORD | Saved window rectangle (used only if it intersects a monitor). |
 
 The old `TransparentBg` value is no longer read; transparent mode is `Background` = 3. Delete the key to reset. Nothing else is written; no files are created except transcripts you save.
@@ -230,7 +241,7 @@ The old `TransparentBg` value is no longer read; transparent mode is `Background
 |---|---|
 | `--model <path>` | Use this model file for this run (overrides the saved one). |
 | `--wav <file>` | Testing aid: use a WAV file as the audio source instead of a microphone (honours the saved `Channel`). |
-| `--test-open-display`, `--test-open-prefill` | Open that settings dialog at startup (screenshot testing). |
+| `--test-open-display`, `--test-open-prefill`, `--test-open-position` | Open that settings dialog at startup (screenshot testing). |
 | `--no-prompt` | Force "Use previous text as context" off for this run (testing aid). |
 | `--test-exit-after <sec>` | Testing aid: exit after this many seconds. |
 | `--test-out <file>` | Testing aid: on exit write the full transcript to this UTF-8 file. |

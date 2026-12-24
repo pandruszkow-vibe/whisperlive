@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 // How the live text is drawn.
 struct DisplayCfg {
@@ -23,6 +24,24 @@ bool EditDisplayDialog(HWND owner, UINT dpi, DisplayCfg& cfg, const std::functio
 
 // Modal editor for the two prefill texts (initial prompt per language). Returns true on OK.
 bool EditPrefillDialog(HWND owner, UINT dpi, std::wstring& en, std::wstring& pl);
+
+enum Dock { DOCK_BOTTOM = 0, DOCK_TOP, DOCK_CUSTOM };
+
+// Where the caption window sits, relative to one screen.
+struct Placement {
+    int screen = 0;          // index into the screen list
+    int dock = DOCK_BOTTOM;  // Bottom / Top are centred horizontally
+    int widthPct = 100;      // % of screen width
+    int height = 170;        // pixels, or % of screen height
+    bool heightPct = false;
+    int margin = 0;          // pixels from the docked edge (Bottom / Top)
+    int x = 0, y = 0;        // Custom only: pixels from the screen's top-left corner
+};
+
+// Modal editor for the window placement; `onApply` moves the window (Apply / OK). Returns true on OK;
+// on cancel the caller restores the old rectangle.
+bool EditPlacementDialog(HWND owner, UINT dpi, const std::vector<std::wstring>& screens, Placement& p,
+                         const std::function<void(const Placement&)>& onApply);
 
 // The settings dialog window currently open, or nullptr. It is unowned when the caption window was
 // hidden when it opened, so GetLastActivePopup(owner) would not find it.
